@@ -2,7 +2,18 @@
  * Footer component for SHAPESHIFTER
  */
 
-export function Footer() {
+interface PageItem {
+  id: string;
+  label: string;
+}
+
+interface FooterProps {
+  pages: PageItem[];
+  currentPage: string;
+  navigate: (page: string) => void;
+}
+
+export function Footer({ pages, navigate }: FooterProps) {
   const currentYear = new Date().getFullYear();
 
   return (
@@ -10,7 +21,12 @@ export function Footer() {
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
         <div className="grid grid-cols-1 gap-8 md:grid-cols-4">
           <div className="col-span-1 md:col-span-2">
-            <a href="/" className="flex items-center gap-2" aria-label="SHAPESHIFTER Home">
+            <button
+              type="button"
+              onClick={() => navigate('home')}
+              className="flex items-center gap-2 text-left"
+              aria-label="SHAPESHIFTER Home"
+            >
               <svg
                 className="w-8 h-8 text-primary-600"
                 fill="none"
@@ -26,83 +42,48 @@ export function Footer() {
                 />
               </svg>
               <span className="text-xl font-bold text-neutral-900">SHAPESHIFTER</span>
-            </a>
+            </button>
             <p className="mt-4 text-sm text-neutral-600 max-w-xs">
               Professional file conversion workspace. Convert videos, audio, images, documents,
-              archives, and utility files with ease.
+              archives, and utility files securely in your browser.
             </p>
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-neutral-900">Product</h3>
+            <h3 className="text-sm font-semibold text-neutral-900">Navigation</h3>
             <ul className="mt-4 space-y-3" role="list">
-              <li>
-                <a
-                  href="#features"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  Features
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#categories"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  Supported Formats
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#pricing"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  Pricing
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#api"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  API
-                </a>
-              </li>
+              {pages.map(page => (
+                <li key={page.id}>
+                  <button
+                    type="button"
+                    onClick={() => navigate(page.id)}
+                    className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
+                  >
+                    {page.label}
+                  </button>
+                </li>
+              ))}
             </ul>
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-neutral-900">Company</h3>
+            <h3 className="text-sm font-semibold text-neutral-900">Privacy & Terms</h3>
             <ul className="mt-4 space-y-3" role="list">
               <li>
-                <a
-                  href="#about"
+                <button
+                  type="button"
+                  onClick={() => navigate('about')}
                   className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
                 >
-                  About
-                </a>
+                  Local Processing Guarantee
+                </button>
               </li>
               <li>
-                <a
-                  href="#blog"
+                <button
+                  type="button"
+                  onClick={() => navigate('help')}
                   className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
                 >
-                  Blog
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#careers"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  Careers
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#contact"
-                  className="text-sm text-neutral-600 hover:text-primary-600 transition-colors"
-                >
-                  Contact
-                </a>
+                  Documentation & FAQ
+                </button>
               </li>
             </ul>
           </div>
@@ -113,24 +94,20 @@ export function Footer() {
               &copy; {currentYear} SHAPESHIFTER. All rights reserved.
             </p>
             <div className="flex items-center gap-6">
-              <a
-                href="#privacy"
+              <button
+                type="button"
+                onClick={() => navigate('about')}
                 className="text-sm text-neutral-500 hover:text-primary-600 transition-colors"
               >
                 Privacy Policy
-              </a>
-              <a
-                href="#terms"
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('help')}
                 className="text-sm text-neutral-500 hover:text-primary-600 transition-colors"
               >
                 Terms of Service
-              </a>
-              <a
-                href="#cookies"
-                className="text-sm text-neutral-500 hover:text-primary-600 transition-colors"
-              >
-                Cookie Policy
-              </a>
+              </button>
             </div>
           </div>
         </div>

@@ -2,19 +2,29 @@
  * Header component for SHAPESHIFTER
  */
 
-import { ReactNode } from 'react';
-
-interface HeaderProps {
-  children?: ReactNode;
+interface PageItem {
+  id: string;
+  label: string;
 }
 
-export function Header({ children }: HeaderProps) {
+interface HeaderProps {
+  pages: PageItem[];
+  currentPage: string;
+  navigate: (page: string) => void;
+}
+
+export function Header({ pages, currentPage, navigate }: HeaderProps) {
   return (
     <header className="sticky top-0 z-40 w-full border-b border-neutral-200 bg-white/80 backdrop-blur-sm">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         <div className="flex h-16 items-center justify-between">
           <div className="flex items-center gap-8">
-            <a href="/" className="flex items-center gap-2" aria-label="SHAPESHIFTER Home">
+            <button
+              type="button"
+              onClick={() => navigate('home')}
+              className="flex items-center gap-2 text-left"
+              aria-label="SHAPESHIFTER Home"
+            >
               <svg
                 className="w-8 h-8 text-primary-600"
                 fill="none"
@@ -30,33 +40,34 @@ export function Header({ children }: HeaderProps) {
                 />
               </svg>
               <span className="text-xl font-bold text-neutral-900">SHAPESHIFTER</span>
-            </a>
+            </button>
             <nav className="hidden md:flex items-center gap-6" aria-label="Main navigation">
-              <a
-                href="#features"
-                className="text-sm font-medium text-neutral-600 hover:text-primary-600 transition-colors"
-              >
-                Features
-              </a>
-              <a
-                href="#categories"
-                className="text-sm font-medium text-neutral-600 hover:text-primary-600 transition-colors"
-              >
-                Categories
-              </a>
-              <a
-                href="#about"
-                className="text-sm font-medium text-neutral-600 hover:text-primary-600 transition-colors"
-              >
-                About
-              </a>
+              {pages
+                .filter(p => p.id !== 'convert')
+                .map(page => (
+                  <button
+                    key={page.id}
+                    type="button"
+                    onClick={() => navigate(page.id)}
+                    className={`text-sm font-medium transition-colors ${
+                      currentPage === page.id
+                        ? 'text-primary-600 font-semibold'
+                        : 'text-neutral-600 hover:text-primary-600'
+                    }`}
+                  >
+                    {page.label}
+                  </button>
+                ))}
             </nav>
           </div>
           <div className="flex items-center gap-4">
-            {children}
-            <a href="#convert" className="hidden sm:inline-flex btn-primary">
+            <button
+              type="button"
+              onClick={() => navigate('home')}
+              className="hidden sm:inline-flex btn-primary text-sm"
+            >
               Start Converting
-            </a>
+            </button>
           </div>
         </div>
       </div>
