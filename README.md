@@ -24,56 +24,6 @@ src/
 └── main.tsx         # Application entry point
 ```
 
-## Getting Started
-
-### Prerequisites
-
-- Node.js 18+ installed and available in PATH.
-- npm installed.
-
-### Installation
-
-```bash
-npm install
-```
-
-### Development
-
-Start the development server with HMR:
-
-```bash
-npm run dev
-```
-
-### Building for Production
-
-Build the optimized production bundle:
-
-```bash
-npm run build
-```
-
-### Testing
-
-Run unit tests with Vitest:
-
-```bash
-npm run test
-```
-
-### Linting & Formatting
-
-Check code style and lint errors:
-
-```bash
-npm run lint
-```
-
-Format code with Prettier:
-
-```bash
-npm run format
-```
 
 ## Features
 
