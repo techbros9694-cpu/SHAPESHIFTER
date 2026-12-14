@@ -218,6 +218,215 @@ export function filterValidFiles(
 }
 
 /**
+ * Format compatibility matrix
+ */
+export const FORMAT_COMPATIBILITY_MATRIX: Record<string, Record<string, string[]>> = {
+  video: {
+    mp4: ['mp4', 'webm', 'mov'],
+    webm: ['mp4', 'mov'],
+    // Note: mp4→webm and webm→mp4 are the primary cross-format conversions supported
+    // by @ffmpeg/core with minimal codec selection (libx264 + libvpx/vorbis)
+  },
+  audio: {
+    mp3: ['mp3', 'wav', 'aac', 'ogg', 'flac'],
+    wav: ['wav', 'mp3', 'aac', 'ogg', 'flac'],
+    aac: ['aac', 'mp3', 'ogg', 'wav'],
+    ogg: ['ogg', 'mp3', 'aac', 'wav'],
+    flac: ['flac', 'ogg', 'wav', 'mp3'],
+  },
+};
+
+/**
+ * Get compatible output formats for a category
+ */
+export function getCompatibleFormats(category: FileCategory): string[] {
+  const mapping = FORMAT_COMPATIBILITY_MATRIX[category];
+  return mapping ? Object.keys(mapping) : [];
+}
+
+/**
+ * Get supported source formats for a target format
+ */
+export function getSupportedSources(category: FileCategory, targetFormat: string): string[] {
+  const mapping = FORMAT_COMPATIBILITY_MATRIX[category];
+  return mapping ? mapping[targetFormat] || [] : [];
+}
+
+/**
+ * Validate output file signature (magic bytes / file signature)
+ *
+ * Checks the first bytes of the blob against known format signatures:
+ * - WAV: RIFF header + WAVE tag at offset 0
+ * - MP4: ftyp box at offset 4 (first 4 bytes "ftyp")
+ * - ZIP: PK signature (0x504B) at offset 0
+ * - PNG: 89 50 4E 47 at offset 0
+ * - JPEG: FF D8 FF at offset 0
+ * - GIF: 47 49 46 at offset 0
+ * - OGG: OggS at offset 0
+ * - FLAC: fLaC at offset 0
+ * - ADTS AAC: 12 bytes starting with 0xFF F1
+ *
+ * Returns validation result with validity and optional error message.
+ */
+export async function validateOutputSignature(
+  blob: Blob,
+  format: string
+): Promise<ValidationResult> {
+  // Empty blob is always invalid
+  if (blob.size === 0) {
+    return { valid: false, error: 'Empty output file' };
+  }
+
+  // Only validate formats that have known signatures in Phase 1
+  const formatLower = format.toLowerCase();
+
+  // Convert blob to Uint8Array for reading magic bytes
+  // Blob.arrayBuffer() returns ArrayBuffer; wrap in Uint8Array
+  const buffer = await blob.arrayBuffer();
+  const u8 = new Uint8Array(buffer);
+
+  // Minimum bytes needed: at least 8 for most checks
+  const minBytes = Math.min(16, blob.size);
+  const firstBytes = u8.slice(0, minBytes);
+
+  // Helper: check if a byte sequence exists at the start
+  const hasSignature = (sig: number[]): boolean => {
+    if (sig.length > firstBytes.length) return false;
+    return firstBytes.slice(0, sig.length).every((b, i) => b === sig[i]);
+  };
+
+  // WAV: RIFF at offset 0, WAVE at offset 8
+  if (
+    hasSignature([0x52, 0x49, 0x46, 0x46]) &&
+    firstBytes.length >= 12 &&
+    firstBytes[8] === 0x57 &&
+    firstBytes[9] === 0x41 &&
+    firstBytes[10] === 0x56 &&
+    firstBytes[11] === 0x45
+  ) {
+    if (formatLower === 'wav') {
+      return { valid: true };
+    }
+  }
+
+  // WebM: EBML header 1A 45 DF A3 at offset 0
+  if (hasSignature([0x1a, 0x45, 0xdf, 0xa3])) {
+    if (formatLower === 'webm') {
+      return { valid: true };
+    }
+  }
+
+  // MP3: FF FB (MPEG-1 Layer III) or FF F3 or FF F2 at offset 0
+  // Handle valid MP3 files with ID3 metadata at the start
+  // ID3 headers start with "ID3" (0x49 0x44 0x33) - skip them to find the MPEG audio frame sync word
+  if (firstBytes.length >= 2 && firstBytes[0] === 0xff && (firstBytes[1] & 0xe0) === 0xe0) {
+    if (formatLower === 'mp3') {
+      return { valid: true };
+    }
+  }
+  // Check for MP3 after optional ID3 header (ID3 starts at offset 0 with "ID3")
+  if (
+    formatLower === 'mp3' &&
+    firstBytes.length >= 3 &&
+    firstBytes[0] === 0x49 &&
+    firstBytes[1] === 0x44 &&
+    firstBytes[2] === 0x33
+  ) {
+    // File has ID3 header; check for MP3 sync word after the ID3 header
+    // ID3v2 header is 10 bytes minimum (identifier + version + flags + size), so check offset 10+
+    const id3Size =
+      ((firstBytes[6] & 0x7f) << 21) |
+      ((firstBytes[7] & 0x7f) << 14) |
+      ((firstBytes[8] & 0x7f) << 7) |
+      (firstBytes[9] & 0x7f);
+    const mp3Offset = 10 + id3Size;
+    if (
+      firstBytes.length >= mp3Offset + 2 &&
+      firstBytes[mp3Offset] === 0xff &&
+      (firstBytes[mp3Offset + 1] & 0xe0) === 0xe0
+    ) {
+      return { valid: true };
+    }
+  }
+
+  // MP4: ftyp box at offset 4 (bytes 4-7 should be "ftyp")
+  if (
+    firstBytes.length >= 8 &&
+    firstBytes[4] === 0x66 &&
+    firstBytes[5] === 0x74 &&
+    firstBytes[6] === 0x79 &&
+    firstBytes[7] === 0x70
+  ) {
+    if (formatLower === 'mp4' || formatLower === 'mov') {
+      return { valid: true };
+    }
+  }
+
+  // ZIP: PK signature 0x504B at offset 0
+  if (hasSignature([0x50, 0x4b])) {
+    if (formatLower === 'zip') {
+      return { valid: true };
+    }
+  }
+
+  // PNG: 89 50 4E 47 at offset 0
+  if (hasSignature([0x89, 0x50, 0x4e, 0x47])) {
+    if (formatLower === 'png') {
+      return { valid: true };
+    }
+  }
+
+  // JPEG: FF D8 FF at offset 0
+  if (hasSignature([0xff, 0xd8, 0xff])) {
+    if (formatLower === 'jpg' || formatLower === 'jpeg') {
+      return { valid: true };
+    }
+  }
+
+  // GIF: 47 49 46 at offset 0 ("GIF")
+  if (hasSignature([0x47, 0x49, 0x46])) {
+    if (formatLower === 'gif') {
+      return { valid: true };
+    }
+  }
+
+  // OGG: OggS at offset 0 ("OggS" magic — first 4 bytes)
+  // OggS: 0x4F 0x67 0x67 0x53
+  if (hasSignature([0x4f, 0x67, 0x67, 0x53])) {
+    if (formatLower === 'ogg') {
+      return { valid: true };
+    }
+  }
+
+  // FLAC: fLaC at offset 0 ("fLaC")
+  // fLaC: 0x66 0x4C 0x61 0x43
+  if (hasSignature([0x66, 0x4c, 0x61, 0x43])) {
+    if (formatLower === 'flac') {
+      return { valid: true };
+    }
+  }
+
+  // ADTS AAC: sync word 0xFFF in first 2 bytes
+  // ADTS: first 2 bytes have high 12 bits set (0xFFF)
+  if (
+    firstBytes.length >= 2 &&
+    (firstBytes[0] & 0xff) === 0xff &&
+    (firstBytes[1] & 0xf0) === 0xf0
+  ) {
+    if (formatLower === 'aac') {
+      return { valid: true };
+    }
+  }
+
+  // If no specific signature matched but blob has content, it might still be valid
+  // However, for strict Phase 1 validation, return invalid if no signature matched
+  return {
+    valid: false,
+    error: `Output file signature does not match expected format "${format}". The converted file may be corrupted.`,
+  };
+}
+
+/**
  * Category configurations
  */
 export const CATEGORIES: CategoryConfig[] = [

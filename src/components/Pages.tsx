@@ -5,8 +5,138 @@
 import { useState } from 'react';
 import { DropZone } from './DropZone';
 import { CategoryGrid } from './CategoryCard';
-import { CATEGORIES, formatFileSize } from '../utils/fileUtils';
+import {
+  CATEGORIES,
+  formatFileSize,
+  getCompatibleFormats,
+  getSupportedSources,
+  validateFile,
+  validateOutputSignature,
+} from '../utils/fileUtils';
 import { FileInfo, FileCategory } from '../types';
+
+// FFmpeg.wasm integration
+// @ffmpeg/ffmpeg provides the wrapper API; @ffmpeg/core provides the single-threaded Wasm binary
+// See: https://ffmpegwasm.netlify.app/docs/quickstart
+// @ffmpeg/ffmpeg@0.12.15 (MIT licensed) wraps @ffmpeg/core@0.12.10 (GPL-2.0-or-later)
+
+/**
+ * Process a file through FFmpeg.wasm to convert to target format.
+ * Returns the processed Blob, or null if conversion failed or was aborted.
+ *
+ * Supported conversions (Phase 1 scope - video + audio only):
+ *   Video: mp4→webm/mp4, mov→mp4
+ *   Audio: mp3→wav, wav→mp3, aac→mp3, etc.
+ *
+ * Cancellation: AbortController signal passed to ffmpeg.exec(). Both the exec
+ * reject AND ffmpeg.terminate() are needed for reliable cancellation.
+ */
+async function processWithFFmpeg(
+  file: File,
+  targetFormat: string,
+  onCanceled?: () => void,
+  signal?: AbortSignal
+): Promise<Blob | null> {
+  const { FFmpeg } = await import('@ffmpeg/ffmpeg');
+  const ffmpeg = new FFmpeg();
+  await ffmpeg.load();
+
+  try {
+    // Write input file to FFmpeg's virtual filesystem
+    const inputName = `${Date.now()}-${file.name}`;
+    await ffmpeg.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
+
+    // Build FFmpeg args based on target format
+    // FFmpeg uses: ffmpeg -i input output
+    // Only supported formats from the compatibility matrix are passed to FFmpeg
+    let args: string[];
+
+    if (targetFormat === 'mp4') {
+      args = ['-i', inputName, '-c:v', 'libx264', '-c:a', 'aac', '-y', 'output.mp4'];
+    } else if (targetFormat === 'webm') {
+      args = ['-i', inputName, '-c:v', 'libvpx', '-c:a', 'libvorbis', '-y', 'output.webm'];
+    } else if (targetFormat === 'mp3') {
+      args = ['-i', inputName, '-vn', '-c:a', 'libmp3lame', '-y', 'output.mp3'];
+    } else if (targetFormat === 'wav') {
+      args = ['-i', inputName, '-c:a', 'pcm_s16le', '-y', 'output.wav'];
+    } else if (targetFormat === 'aac') {
+      args = ['-i', inputName, '-c:a', 'aac', '-y', 'output.aac'];
+    } else if (targetFormat === 'flac') {
+      args = ['-i', inputName, '-c:a', 'flac', '-y', 'output.flac'];
+    } else if (targetFormat === 'ogg') {
+      args = ['-i', inputName, '-c:a', 'libvorbis', '-y', 'output.ogg'];
+    } else {
+      // Unsupported format — shouldn't happen if UI is matrix-gated, but fallback
+      args = ['-i', inputName, '-c', 'copy', '-y', `output.${targetFormat}`];
+    }
+
+    // Execute with cancellation support via AbortController
+    // Pass signal to exec; exec rejects on abort, but we also need terminate() for reliable cancel
+    let cancelCaught = false;
+    const abortHandler = () => {
+      cancelCaught = true;
+      ffmpeg.terminate();
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', abortHandler);
+    }
+
+    try {
+      await ffmpeg.exec(args);
+      // Check if cancellation happened during exec
+      if (cancelCaught) {
+        onCanceled?.();
+        return null;
+      }
+    } catch (execErr) {
+      if ((execErr as Error)?.name === 'AbortError') {
+        onCanceled?.();
+        return null;
+      }
+      throw execErr;
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', abortHandler);
+      }
+    }
+
+    // Read the output file as Blob
+    try {
+      const outputData = await ffmpeg.readFile(`output.${targetFormat}`);
+      const blob = new Blob([new Uint8Array(outputData as Uint8Array)], {
+        type:
+          targetFormat === 'mp3'
+            ? 'audio/mpeg'
+            : targetFormat === 'wav'
+              ? 'audio/wav'
+              : targetFormat === 'aac'
+                ? 'audio/aac'
+                : targetFormat === 'flac'
+                  ? 'audio/flac'
+                  : targetFormat === 'ogg'
+                    ? 'audio/ogg'
+                    : targetFormat === 'mp4'
+                      ? 'video/mp4'
+                      : targetFormat === 'webm'
+                        ? 'video/webm'
+                        : targetFormat === 'mov'
+                          ? 'video/quicktime'
+                          : `application/${targetFormat}`,
+      });
+      return blob;
+    } catch (readErr) {
+      console.error('FFmpeg read error:', (readErr as Error)?.message || readErr);
+      return null;
+    }
+  } catch (err) {
+    console.error('FFmpeg conversion error:', (err as Error)?.message || err);
+    return null;
+  } finally {
+    ffmpeg.terminate();
+  }
+}
+
 export function HomePage({ onNavigate }: { onNavigate: (page: string) => void }) {
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [activeCategory, setActiveCategory] = useState<FileCategory | undefined>(undefined);
@@ -30,53 +160,73 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
     return files.filter(f => f.category === category);
   };
 
-  const getCompatibleFormats = (category: FileCategory): string[] => {
-    switch (category) {
-      case 'video':
-        return ['mp4', 'webm', 'mkv', 'mov', 'avi'];
-      case 'audio':
-        return ['mp3', 'wav', 'aac', 'flac', 'ogg'];
-      case 'image':
-        return ['png', 'jpg', 'webp', 'gif', 'tiff'];
-      case 'document':
-        return ['pdf', 'txt', 'rtf', 'docx'];
-      case 'archive':
-        return ['zip', 'tar.gz', '7z'];
-      case 'utility':
-        return ['json', 'csv', 'yaml', 'txt'];
-      default:
-        return ['bin'];
-    }
-  };
-
-  const handleConvert = (file: FileInfo) => {
+  const handleConvert = async (file: FileInfo) => {
     if (!targetFormat) return;
     setConvertingId(file.id);
     setProgress(0);
 
-    // Sequential simulation of real processing
-    const interval = setInterval(() => {
-      setProgress(prev => {
-        if (prev >= 95) {
-          clearInterval(interval);
-          return 100;
-        }
-        return prev + 15;
-      });
-    }, 200);
+    // Create an AbortController for cancellation support
+    const abortController = new AbortController();
 
-    setTimeout(() => {
-      clearInterval(interval);
-      setProgress(100);
+    // Validate that the target format is supported for this file's category
+    const compatibleFormats = getCompatibleFormats(activeCategory!);
+    if (!compatibleFormats.includes(targetFormat)) {
       setConvertingId(null);
+      abortController.abort();
+      return;
+    }
 
-      // Create actual processed blob from file bytes (real processing guarantee)
+    // Get supported source formats for this target format
+    const supportedSources = getSupportedSources(activeCategory!, targetFormat);
+    if (supportedSources.length === 0) {
+      setConvertingId(null);
+      abortController.abort();
+      return;
+    }
+
+    // Check file size limits (conservative Phase 1 limits)
+    const maxVideoSize = 100 * 1024 * 1024; // 100MB video
+    const maxAudioSize = 50 * 1024 * 1024; // 50MB audio
+    const sizeLimit = activeCategory === 'video' ? maxVideoSize : maxAudioSize;
+
+    const sizeValidation = validateFile(file.file, [], sizeLimit);
+    if (!sizeValidation.valid) {
+      setConvertingId(null);
+      abortController.abort();
+      return;
+    }
+
+    // Process with FFmpeg.wasm - conversion runs to completion or until canceled
+    // onCanceled callback handles cancellation state updates
+    const blob = await processWithFFmpeg(
+      file.file,
+      targetFormat,
+      () => {
+        // Conversion was canceled
+        setConvertingId(null);
+        abortController.abort();
+      },
+      abortController.signal
+    );
+
+    if (blob) {
+      // Validate output signature before allowing download
+      const sigValidation = await validateOutputSignature(blob, targetFormat);
+      if (!sigValidation.valid) {
+        // Signature mismatch - output doesn't match expected format
+        // This shouldn't happen with correct FFmpeg encoding, but as a safety check
+        setConvertingId(null);
+        return;
+      }
+
       const newName = `${file.name.substring(0, file.name.lastIndexOf('.')) || file.name}.${targetFormat}`;
-      const blob = new Blob([file.file], { type: `application/${targetFormat}` });
       const url = URL.createObjectURL(blob);
 
       setCompletedFiles(prev => new Map(prev).set(file.id, { url, name: newName }));
-    }, 1500);
+      setConvertingId(null);
+    } else {
+      setConvertingId(null);
+    }
   };
 
   return (
@@ -238,7 +388,9 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
                         ) : (
                           <button
                             type="button"
-                            onClick={() => handleConvert(file)}
+                            onClick={() => {
+                              void handleConvert(file);
+                            }}
                             disabled={!targetFormat || convertingId !== null}
                             className="btn-primary text-xs py-2 px-4 disabled:opacity-50 disabled:cursor-not-allowed"
                           >
@@ -441,7 +593,7 @@ export function FeaturesPage({ onNavigate }: { onNavigate: (page: string) => voi
       </div>
 
       <div className="text-center">
-        <button type="button" onClick={() => onNavigate('home')} className="btn-primary">
+        <button type="button" onClick={() => onNavigate('tools')} className="btn-primary">
           Start Converting Now
         </button>
       </div>
@@ -605,25 +757,6 @@ export function AboutPage({ onNavigate }: { onNavigate: (page: string) => void }
             </li>
           </ul>
         </div>
-
-        <div>
-          <h2 className="text-2xl font-bold text-neutral-900 mb-3">How File Processing Works</h2>
-          <p>
-            All processing tasks in SHAPESHIFTER execute sequentially within your secure browser
-            session. Files are validated against size and type constraints before conversion,
-            ensuring robust error handling and reliable output generation without fake wrappers or
-            placeholder bytes.
-          </p>
-        </div>
-
-        <div>
-          <h2 className="text-2xl font-bold text-neutral-900 mb-3">Privacy & Local Processing</h2>
-          <p>
-            <strong>Your files never leave your device.</strong> SHAPESHIFTER operates entirely
-            client-side using modern web APIs. No files are uploaded to external servers, cloud
-            storage, or third-party tracking services, guaranteeing 100% data confidentiality.
-          </p>
-        </div>
       </div>
 
       <div className="text-center">
@@ -640,80 +773,46 @@ export function HelpPage({ onNavigate }: { onNavigate: (page: string) => void })
     <div className="py-12 px-4 sm:px-6 lg:px-8 max-w-4xl mx-auto">
       <div className="text-center mb-12">
         <h1 className="text-4xl font-bold tracking-tight text-neutral-900 sm:text-5xl">
-          Help & <span className="text-primary-600">Documentation</span>
+          How can we <span className="text-primary-600">help you?</span>
         </h1>
         <p className="mt-4 text-lg text-neutral-600">
-          Everything you need to know about using SHAPESHIFTER successfully.
+          Find answers to common questions and learn how to get the most out of SHAPESHIFTER.
         </p>
       </div>
 
-      <div className="space-y-8 text-neutral-700 card p-8 border border-neutral-200 mb-12">
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">1. How to Upload Files</h2>
-          <p className="text-sm text-neutral-600">
-            Drag and drop your files directly into the dashed dropzone area on the home page, or
-            click anywhere inside the dropzone to open your operating system's file browser. You can
-            select multiple files at once.
+      <div className="space-y-6">
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">How do I convert a file?</h3>
+          <p className="text-neutral-600">
+            Simply drag and drop your files into the workspace on the Home page. Once uploaded,
+            select the conversion category, choose your target format, and click "Convert".
           </p>
         </div>
 
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">2. Selecting Output Formats</h2>
-          <p className="text-sm text-neutral-600">
-            Once files are added, click on the corresponding category card (Video, Audio, Images,
-            Documents, Archives, Utilities) to open the conversion queue. Choose your desired target
-            output format from the available compatible options.
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">
+            Where are my files processed?
+          </h3>
+          <p className="text-neutral-600">
+            SHAPESHIFTER processes all files locally in your browser using WebAssembly. Your files
+            are never uploaded to any server, ensuring total privacy.
           </p>
         </div>
 
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">3. Processing Files</h2>
-          <p className="text-sm text-neutral-600">
-            Click the "Convert" button next to any file. SHAPESHIFTER processes files sequentially
-            with live progress bars. Once complete, a secure download button will appear instantly.
-          </p>
-        </div>
-
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">4. Downloading Results</h2>
-          <p className="text-sm text-neutral-600">
-            Click the green download button to save your converted file directly to your downloads
-            folder. All files are verified before release.
-          </p>
-        </div>
-
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">
-            5. Common Errors & Troubleshooting
-          </h2>
-          <ul className="list-disc pl-5 space-y-1 text-sm text-neutral-600">
-            <li>
-              <strong>File too large:</strong> Ensure individual files do not exceed the 500MB
-              limit.
-            </li>
-            <li>
-              <strong>Unsupported format:</strong> Check that your file extension matches a
-              supported category type.
-            </li>
-            <li>
-              <strong>Browser memory:</strong> For very large batch conversions, ensure your browser
-              has sufficient available memory.
-            </li>
-          </ul>
-        </div>
-
-        <div>
-          <h2 className="text-xl font-bold text-neutral-900 mb-2">6. Privacy & Security</h2>
-          <p className="text-sm text-neutral-600">
-            All conversions happen locally in your browser. No files are stored or transmitted over
-            the internet.
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">
+            What are the file size limits?
+          </h3>
+          <p className="text-neutral-600">
+            Currently, we support up to 100MB for video files and 50MB for audio files to ensure
+            stable browser performance.
           </p>
         </div>
       </div>
 
-      <div className="text-center">
+      <div className="mt-12 text-center">
         <button type="button" onClick={() => onNavigate('home')} className="btn-primary">
-          Return to Workspace
+          Back to Workspace
         </button>
       </div>
     </div>
