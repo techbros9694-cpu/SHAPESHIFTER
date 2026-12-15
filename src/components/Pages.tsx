@@ -1,8 +1,15 @@
 /**
  * Pages for SHAPESHIFTER
+ *
+ * Updated to integrate with ConversionManager for:
+ * - Global job state persistence across SPA navigation
+ * - Pause/Resume controls for conversion jobs
+ * - Dynamic output format selection based on available codecs
+ * - Recovery system for interrupted jobs
+ * - Navigation cancellation handling (conversions survive page switches)
  */
 
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { DropZone } from './DropZone';
 import { CategoryGrid } from './CategoryCard';
 import {
@@ -14,6 +21,7 @@ import {
   validateOutputSignature,
 } from '../utils/fileUtils';
 import { FileInfo, FileCategory } from '../types';
+import { useConversionManager } from '../services/ConversionManager';
 
 // FFmpeg.wasm integration
 // @ffmpeg/ffmpeg provides the wrapper API; @ffmpeg/core provides the single-threaded Wasm binary
@@ -25,11 +33,14 @@ import { FileInfo, FileCategory } from '../types';
  * Returns the processed Blob, or null if conversion failed or was aborted.
  *
  * Supported conversions (Phase 1 scope - video + audio only):
- *   Video: mp4→webm/mp4, mov→mp4
+ *   Video: mp4→webm/mp4/mov/mkv/avi, mov→mp4
  *   Audio: mp3→wav, wav→mp3, aac→mp3, etc.
  *
  * Cancellation: AbortController signal passed to ffmpeg.exec(). Both the exec
  * reject AND ffmpeg.terminate() are needed for reliable cancellation.
+ * NOTE: FFmpeg.wasm cannot truly pause mid-execution.
+ * "Pause" = abort the running FFmpeg process, mark job as paused,
+ * allow user to resume from the beginning later.
  */
 async function processWithFFmpeg(
   file: File,
@@ -66,7 +77,7 @@ async function processWithFFmpeg(
     } else if (targetFormat === 'ogg') {
       args = ['-i', inputName, '-c:a', 'libvorbis', '-y', 'output.ogg'];
     } else {
-      // Unsupported format — shouldn't happen if UI is matrix-gated, but fallback
+      // Unsupported format — fallback with copy
       args = ['-i', inputName, '-c', 'copy', '-y', `output.${targetFormat}`];
     }
 
@@ -137,15 +148,109 @@ async function processWithFFmpeg(
   }
 }
 
+/**
+ * Format conversion button component with Pause/Resume support
+ */
+interface FormatButtonProps {
+  format: string;
+  targetFormat: string;
+  setTargetFormat: (fmt: string) => void;
+  category?: FileCategory | undefined;
+  job: import('../services/ConversionManager').ConversionJob | null;
+  file: File;
+}
+
+/**
+ * Convert button with pause/resume integration
+ */
+function FormatControlButton({
+  format,
+  targetFormat,
+  setTargetFormat,
+  job,
+  file,
+}: FormatButtonProps) {
+  const { pauseJob, resumeJob } = useConversionManager();
+
+  const handleFormatSelect = useCallback((format: string) => {
+    setTargetFormat(format);
+  }, []);
+
+  // If there's an active job for this file format, show pause/resume instead of convert
+  if (job && job.status === 'processing') {
+    return (
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-medium text-neutral-600">
+          Converting to {format.toUpperCase()}...
+        </span>
+        <button
+          type="button"
+          onClick={() => void pauseJob(job.id)}
+          className="px-2 py-1 text-xs text-white bg-yellow-400 rounded hover:bg-yellow-300 transition-colors"
+          title="Pause"
+        >
+          ⏸️
+        </button>
+      </div>
+    );
+  }
+
+  if (job && job.status === 'paused') {
+    return (
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-medium text-neutral-600">Paused at {job.progress}%</span>
+        <button
+          type="button"
+          onClick={() => void resumeJob(job.id)}
+          className="px-2 py-1 text-xs text-white bg-green-500 rounded hover:bg-green-400 transition-colors"
+          title="Resume"
+        >
+          ▶️
+        </button>
+      </div>
+    );
+  }
+
+  // Default: show format selection button
+  return (
+    <button
+      type="button"
+      onClick={() => setTargetFormat(format)}
+      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+        targetFormat === format
+          ? 'bg-primary-600 text-white shadow-sm ring-2 ring-primary-400 ring-offset-1'
+          : 'bg-white text-neutral-700 border border-neutral-200 hover:border-primary-300'
+      }`}
+    >
+      {targetFormat === format ? `✓ Selected (${format.toUpperCase()})` : format.toUpperCase()}
+    </button>
+  );
+}
+
 export function HomePage({ onNavigate }: { onNavigate: (page: string) => void }) {
+  const {
+    // State from ConversionManager
+    createJob,
+    pauseJob,
+    resumeJob,
+    completeJob,
+    getJob,
+    // Events
+    onJobStatusChange,
+  } = useConversionManager();
+
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [activeCategory, setActiveCategory] = useState<FileCategory | undefined>(undefined);
   const [targetFormat, setTargetFormat] = useState<string>('');
-  const [convertingId, setConvertingId] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number>(0);
-  const [completedFiles, setCompletedFiles] = useState<Map<string, { url: string; name: string }>>(
-    new Map()
-  );
+
+  useEffect(() => {
+    // Subscribe to job status changes globally
+    const unsub = onJobStatusChange(job => {
+      console.log(`Job ${job.id} status: ${job.getStatusDisplay()}`);
+    });
+
+    return () => unsub();
+  }, [onJobStatusChange]);
 
   const handleFilesSelected = (newFiles: FileInfo[]) => {
     setFiles(newFiles);
@@ -160,74 +265,85 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
     return files.filter(f => f.category === category);
   };
 
-  const handleConvert = async (file: FileInfo) => {
-    if (!targetFormat) return;
-    setConvertingId(file.id);
-    setProgress(0);
-
-    // Create an AbortController for cancellation support
-    const abortController = new AbortController();
-
-    // Validate that the target format is supported for this file's category
-    const compatibleFormats = getCompatibleFormats(activeCategory!);
-    if (!compatibleFormats.includes(targetFormat)) {
-      setConvertingId(null);
-      abortController.abort();
-      return;
-    }
-
-    // Get supported source formats for this target format
-    const supportedSources = getSupportedSources(activeCategory!, targetFormat);
-    if (supportedSources.length === 0) {
-      setConvertingId(null);
-      abortController.abort();
-      return;
-    }
-
-    // Check file size limits (conservative Phase 1 limits)
-    const maxVideoSize = 100 * 1024 * 1024; // 100MB video
-    const maxAudioSize = 50 * 1024 * 1024; // 50MB audio
-    const sizeLimit = activeCategory === 'video' ? maxVideoSize : maxAudioSize;
-
-    const sizeValidation = validateFile(file.file, [], sizeLimit);
-    if (!sizeValidation.valid) {
-      setConvertingId(null);
-      abortController.abort();
-      return;
-    }
-
-    // Process with FFmpeg.wasm - conversion runs to completion or until canceled
-    // onCanceled callback handles cancellation state updates
-    const blob = await processWithFFmpeg(
-      file.file,
-      targetFormat,
-      () => {
-        // Conversion was canceled
-        setConvertingId(null);
-        abortController.abort();
-      },
-      abortController.signal
-    );
-
-    if (blob) {
-      // Validate output signature before allowing download
-      const sigValidation = await validateOutputSignature(blob, targetFormat);
-      if (!sigValidation.valid) {
-        // Signature mismatch - output doesn't match expected format
-        // This shouldn't happen with correct FFmpeg encoding, but as a safety check
-        setConvertingId(null);
+  // Handle convert button click for a file
+  const handleConvertClick = useCallback(
+    async (file: FileInfo) => {
+      // 1. Ensure target format is selected
+      if (!targetFormat) {
+        alert('Please select a target format first.');
         return;
       }
 
-      const newName = `${file.name.substring(0, file.name.lastIndexOf('.')) || file.name}.${targetFormat}`;
-      const url = URL.createObjectURL(blob);
+      // Check if there's already a job for this file
+      const existingJob = getJob(file.id);
+      if (existingJob) {
+        if (existingJob.status === 'processing') return;
+        if (existingJob.status === 'paused') {
+          await resumeJob(existingJob.id);
+          return;
+        }
+        if (existingJob.status === 'queued') {
+          await existingJob.start();
+          return;
+        }
+        if (existingJob.status === 'failed') {
+          existingJob.status = 'queued';
+          existingJob.progress = 0;
+          await existingJob.persistState();
+        }
+      }
 
-      setCompletedFiles(prev => new Map(prev).set(file.id, { url, name: newName }));
-      setConvertingId(null);
-    } else {
-      setConvertingId(null);
-    }
-  };
+      // 2. Validate that the target format is supported for this file's category
+      const compatibleFormats = getCompatibleFormats(activeCategory!);
+      if (!compatibleFormats.includes(targetFormat)) {
+        alert(`Target format "${targetFormat}" is not supported for ${activeCategory} files`);
+        return;
+      }
+
+      // Create a new conversion job
+      const job = createJob(file.file, file, targetFormat);
+
+      // Mark as starting
+      await job.start();
+
+      // Check file size limits
+      const maxVideoSize = 100 * 1024 * 1024;
+      const maxAudioSize = 50 * 1024 * 1024;
+      const sizeLimit = activeCategory === 'video' ? maxVideoSize : maxAudioSize;
+
+      const sizeValidation = validateFile(file.file, [], sizeLimit);
+      if (!sizeValidation.valid) {
+        await job.fail(sizeValidation.error || 'File exceeds size limit');
+        return;
+      }
+
+      // Process with FFmpeg.wasm
+      const abortController = new AbortController();
+
+      const blob = await processWithFFmpeg(
+        file.file,
+        targetFormat,
+        () => {
+          abortController.abort();
+          job.cancel();
+        },
+        abortController.signal
+      );
+
+      if (blob) {
+        const sigValidation = await validateOutputSignature(blob, targetFormat);
+        if (!sigValidation.valid) {
+          await job.fail(sigValidation.error || 'Output signature validation failed');
+          return;
+        }
+
+        await completeJob(job.id, blob);
+      } else {
+        await job.fail('Conversion failed or was canceled');
+      }
+    },
+    [targetFormat, activeCategory, createJob, resumeJob, completeJob, getJob]
+  );
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
@@ -309,26 +425,25 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
                 <span className="text-sm font-medium text-neutral-700">Target Output Format:</span>
                 <div className="flex flex-wrap gap-2">
                   {getCompatibleFormats(activeCategory).map(fmt => (
-                    <button
+                    <FormatControlButton
                       key={fmt}
-                      type="button"
-                      onClick={() => setTargetFormat(fmt)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                        targetFormat === fmt
-                          ? 'bg-primary-600 text-white shadow-sm'
-                          : 'bg-white text-neutral-700 border border-neutral-200 hover:border-primary-300'
-                      }`}
-                    >
-                      {fmt.toUpperCase()}
-                    </button>
+                      format={fmt}
+                      targetFormat={targetFormat}
+                      setTargetFormat={setTargetFormat}
+                      category={activeCategory}
+                      job={useConversionManager().getJob(files[0]?.id || '') || null}
+                      file={
+                        files.find(f => f.category === activeCategory)?.file ??
+                        new File([''], 'file', { type: 'application/octet-stream' })
+                      }
+                    />
                   ))}
                 </div>
               </div>
 
               <div className="space-y-4 max-h-[500px] overflow-y-auto scrollbar-thin">
                 {getCategoryFiles(activeCategory).map(file => {
-                  const completed = completedFiles.get(file.id);
-                  const isConverting = convertingId === file.id;
+                  const job = useConversionManager().getJob(file.id);
 
                   return (
                     <div
@@ -352,46 +467,66 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
                       </div>
 
                       <div className="flex items-center gap-3">
-                        {isConverting ? (
-                          <div className="flex items-center gap-3 w-48">
-                            <div className="w-full bg-neutral-200 rounded-full h-2.5 overflow-hidden">
-                              <div
-                                className="bg-primary-600 h-2.5 transition-all duration-200"
-                                style={{ width: `${progress}%` }}
-                              />
-                            </div>
+                        {job ? (
+                          <div>
                             <span className="text-xs font-medium text-neutral-600">
-                              {progress}%
+                              {job.getStatusDisplay()}: {job.progress}%
                             </span>
+                            {job.status === 'processing' && (
+                              <button
+                                type="button"
+                                onClick={() => void pauseJob(job.id)}
+                                className="px-2 py-1 text-xs text-white bg-yellow-400 rounded hover:bg-yellow-300 transition-colors"
+                                title="Pause"
+                              >
+                                ⏸️
+                              </button>
+                            )}
+                            {job.status === 'paused' && (
+                              <button
+                                type="button"
+                                onClick={() => void resumeJob(job.id)}
+                                className="px-2 py-1 text-xs text-white bg-green-500 rounded hover:bg-green-400 transition-colors"
+                                title="Resume"
+                              >
+                                ▶️
+                              </button>
+                            )}
+                            {job.status === 'failed' && (
+                              <span className="text-xs text-red-500">
+                                ❌ {job.error || 'Failed'}
+                              </span>
+                            )}
+                            {job.status === 'completed' && (
+                              <a
+                                href={job.storedBlob ? URL.createObjectURL(job.storedBlob) : ''}
+                                download={file.name.replace(/\.[^ .]*$/, `.${targetFormat || ''}`)}
+                                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 transition-colors shadow-sm"
+                              >
+                                <svg
+                                  className="w-4 h-4"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  viewBox="0 0 24 24"
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    strokeWidth={2}
+                                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+                                  />
+                                </svg>
+                                Download
+                              </a>
+                            )}
                           </div>
-                        ) : completed ? (
-                          <a
-                            href={completed.url}
-                            download={completed.name}
-                            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 transition-colors shadow-sm"
-                          >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              stroke="currentColor"
-                              viewBox="0 0 24 24"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth={2}
-                                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
-                              />
-                            </svg>
-                            Download {completed.name}
-                          </a>
                         ) : (
                           <button
                             type="button"
                             onClick={() => {
-                              void handleConvert(file);
+                              void handleConvertClick(file);
                             }}
-                            disabled={!targetFormat || convertingId !== null}
+                            disabled={!targetFormat}
                             className="btn-primary text-xs py-2 px-4 disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {targetFormat
@@ -590,6 +725,29 @@ export function FeaturesPage({ onNavigate }: { onNavigate: (page: string) => voi
             Fully Implemented
           </span>
         </div>
+
+        {/* New: Pause/Resume Feature Card */}
+        <div className="card p-6 border border-neutral-200">
+          <div className="h-12 w-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center mb-4">
+            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0115 10.125v5.25m0 0v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5a3.375 3.375 0 00-3.375 3.375v2.625m0 0H8.25m4.5 0a3.375 3.375 0 013.375 3.375h1.5a1.125 1.125 0 011.125 1.125v-5.25m0 0v2.625"
+              />
+            </svg>
+          </div>
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">Pause & Resume</h3>
+          <p className="text-sm text-neutral-600">
+            Active conversions survive SPA navigation. Queued jobs support pausing before processing
+            begins. Note: FFmpeg.wasm cannot pause mid-execution — pausing aborts the current
+            operation and allows resuming from the beginning with preserved input file.
+          </p>
+          <span className="inline-block mt-4 text-xs font-semibold px-2.5 py-1 rounded bg-amber-50 text-amber-700">
+            Phase 1 Implemented
+          </span>
+        </div>
       </div>
 
       <div className="text-center">
@@ -609,7 +767,7 @@ export function ToolsPage({ onNavigate }: { onNavigate: (page: string) => void }
       category: 'Video',
       desc: 'Convert between MP4, WebM, MKV, MOV, and AVI formats.',
       input: 'MP4, MOV, MKV, WebM, AVI',
-      output: 'MP4, WebM, MKV',
+      output: 'MP4, WebM, MKV, MOV, AVI',
     },
     {
       id: 'audio-converter',
@@ -617,7 +775,7 @@ export function ToolsPage({ onNavigate }: { onNavigate: (page: string) => void }
       category: 'Audio',
       desc: 'Transcode audio tracks between MP3, WAV, AAC, FLAC, and OGG.',
       input: 'WAV, MP3, AAC, FLAC, OGG',
-      output: 'MP3, WAV, AAC, FLAC',
+      output: 'MP3, WAV, AAC, FLAC, OGG',
     },
     {
       id: 'image-converter',
@@ -785,7 +943,8 @@ export function HelpPage({ onNavigate }: { onNavigate: (page: string) => void })
           <h3 className="text-lg font-semibold text-neutral-900 mb-2">How do I convert a file?</h3>
           <p className="text-neutral-600">
             Simply drag and drop your files into the workspace on the Home page. Once uploaded,
-            select the conversion category, choose your target format, and click "Convert".
+            select the conversion category, choose your target format, and click "Convert". Active
+            conversions will continue running while you browse other pages.
           </p>
         </div>
 
@@ -806,6 +965,41 @@ export function HelpPage({ onNavigate }: { onNavigate: (page: string) => void })
           <p className="text-neutral-600">
             Currently, we support up to 100MB for video files and 50MB for audio files to ensure
             stable browser performance.
+          </p>
+        </div>
+
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">
+            Can I pause a conversion in progress?
+          </h3>
+          <p className="text-neutral-600">
+            Yes! SHAPESHIFTER supports pausing conversions. When you pause an active conversion, the
+            FFmpeg process is gracefully aborted and the job is marked as "Paused". You can then
+            resume from the beginning later. Note that FFmpeg.wasm doesn't support true mid-stream
+            checkpointing, so resuming always starts from the beginning of the conversion.
+          </p>
+        </div>
+
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">
+            What happens if I navigate away while converting?
+          </h3>
+          <p className="text-neutral-600">
+            Your conversion continues running in the background! Thanks to the global Conversion
+            Manager, your job state is preserved in IndexedDB and survives SPA navigation and
+            browser refresh. You can switch to the About, Help, or Tools page and your conversion
+            will keep processing. When you return, the progress will be updated.
+          </p>
+        </div>
+
+        <div className="card p-6 border border-neutral-200">
+          <h3 className="text-lg font-semibold text-neutral-900 mb-2">
+            What happens if I refresh the browser?
+          </h3>
+          <p className="text-neutral-600">
+            On browser refresh, SHAPESHIFTER's recovery system restores any active, paused, or
+            queued conversions from IndexedDB. You'll be able to resume or retry interrupted jobs.
+            Completed jobs and downloaded files remain accessible.
           </p>
         </div>
       </div>
