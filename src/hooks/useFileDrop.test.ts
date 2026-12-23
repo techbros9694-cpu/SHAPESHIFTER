@@ -20,6 +20,24 @@ describe('useFileDrop', () => {
     expect(result.current.errors).toEqual([]);
   });
 
+  it('initializes with provided files', () => {
+    const initialFiles = [
+      {
+        id: 'existing-1',
+        name: 'existing.mp4',
+        size: 4,
+        type: 'video/mp4',
+        lastModified: 0,
+        category: 'video' as const,
+        file: new File(['test'], 'existing.mp4', { type: 'video/mp4' }),
+      },
+    ];
+    const { result } = renderHook(() => useFileDrop({ initialFiles }));
+
+    expect(result.current.files).toHaveLength(1);
+    expect(result.current.files[0].name).toBe('existing.mp4');
+  });
+
   it('handles file selection via input', () => {
     const { result } = renderHook(() => useFileDrop());
 

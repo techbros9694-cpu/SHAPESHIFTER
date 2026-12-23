@@ -11,6 +11,7 @@ import {
   filterValidFiles,
   validateFile,
   countFilesByCategory,
+  getOutputFileName,
   CATEGORIES,
   getCategoryConfig,
 } from './fileUtils';
@@ -189,6 +190,16 @@ describe('fileUtils', () => {
       expect(counts.video).toBe(1);
       expect(counts.image).toBe(1);
       expect(counts.audio).toBe(0);
+    });
+  });
+
+  describe('getOutputFileName', () => {
+    it('replaces only the file extension', () => {
+      expect(getOutputFileName('clip.final.mp4', 'webm')).toBe('clip.final.webm');
+    });
+
+    it('handles names without an extension and formats with a leading dot', () => {
+      expect(getOutputFileName('recording', '.MP3')).toBe('recording.mp3');
     });
   });
 

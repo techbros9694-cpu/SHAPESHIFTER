@@ -7,10 +7,11 @@
  * - Recovery system restores interrupted/paused jobs on reload
  */
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Footer } from './components/Footer';
 import { HomePage, FeaturesPage, ToolsPage, AboutPage, HelpPage } from './components/Pages';
 import { useConversionManager } from './services/ConversionManager';
+import { FileInfo } from './types';
 
 const pages = [
   { id: 'home', label: 'Home', href: '/', exact: true },
@@ -22,53 +23,11 @@ const pages = [
 ];
 
 export function App() {
-  const {
-    jobsByStatus,
-    clearAll,
-    // Events
-    onJobStatusChange,
-    onJobComplete,
-    onJobFailed,
-    onJobPaused,
-    onRecoveryComplete,
-  } = useConversionManager();
+  const { jobsByStatus, clearAll } = useConversionManager();
 
   const [currentPage, setCurrentPage] = useState<string>('home');
-
-  useEffect(() => {
-    // Subscribe to job status changes for global UI updates
-    const unsubStatus = onJobStatusChange(job => {
-      console.log(`Conversion job ${job.id}: ${job.getStatusDisplay()} - ${job.targetFormat}`);
-    });
-
-    // Subscribe to completion events
-    const unsubComplete = onJobComplete(job => {
-      console.log(`Conversion job ${job.id} completed: ${job.file.name}`);
-    });
-
-    // Subscribe to failure events
-    const unsubFailed = onJobFailed(job => {
-      console.error(`Conversion job ${job.id} failed: ${job.error}`);
-    });
-
-    // Subscribe to pause events
-    const unsubPaused = onJobPaused(job => {
-      console.log(`Conversion job ${job.id} paused`);
-    });
-
-    // Subscribe to recovery complete events
-    const unsubRecovery = onRecoveryComplete(jobs => {
-      console.log(`Recovery complete: ${jobs.length} jobs recovered from storage`);
-    });
-
-    return () => {
-      unsubStatus();
-      unsubComplete();
-      unsubFailed();
-      unsubPaused();
-      unsubRecovery();
-    };
-  }, [onJobStatusChange, onJobComplete, onJobFailed, onJobPaused, onRecoveryComplete]);
+  // Selected files live at app level so they survive SPA navigation
+  const [files, setFiles] = useState<FileInfo[]>([]);
 
   const navigate = (page: string) => {
     setCurrentPage(page);
@@ -78,7 +37,7 @@ export function App() {
   const renderPage = () => {
     switch (currentPage) {
       case 'home':
-        return <HomePage onNavigate={navigate} />;
+        return <HomePage onNavigate={navigate} files={files} onFilesChange={setFiles} />;
       case 'features':
         return <FeaturesPage onNavigate={navigate} />;
       case 'tools':
@@ -89,7 +48,7 @@ export function App() {
         return <HelpPage onNavigate={navigate} />;
       case 'convert':
       default:
-        return <HomePage onNavigate={navigate} />;
+        return <HomePage onNavigate={navigate} files={files} onFilesChange={setFiles} />;
     }
   };
 
@@ -122,11 +81,12 @@ export function App() {
           </div>
           <button
             type="button"
-            onClick={() => clearAll()}
+            onClick={() => void clearAll()}
             className="ml-auto text-white hover:opacity-80 transition-opacity"
             title="Clear all conversions"
+            aria-label="Clear all conversions"
           >
-            ✕
+            Clear all
           </button>
         </div>
       )}

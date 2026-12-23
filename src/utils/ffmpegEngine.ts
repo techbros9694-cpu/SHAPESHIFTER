@@ -8,6 +8,138 @@
 
 import { FileCategory } from '../types';
 
+/**
+ * Local FFmpeg.wasm assets served from `public/ffmpeg/`.
+ *
+ * Source files (kept in sync with the installed packages):
+ * - ffmpeg-core.js / ffmpeg-core.wasm : @ffmpeg/core@0.12.10 (dist/esm)
+ * - worker.js / const.js / errors.js  : @ffmpeg/ffmpeg@0.12.15 (dist/esm)
+ *
+ * Using local same-origin URLs avoids CDN requests and keeps the app working
+ * offline. `classWorkerURL` is required because Vite pre-bundles
+ * `@ffmpeg/ffmpeg`, which would otherwise break the package's default
+ * `new URL('./worker.js', import.meta.url)` resolution.
+ */
+const FFMPEG_ASSET_BASE = `${import.meta.env.BASE_URL}ffmpeg`;
+
+export const FFMPEG_LOAD_CONFIG = {
+  coreURL: `${FFMPEG_ASSET_BASE}/ffmpeg-core.js`,
+  wasmURL: `${FFMPEG_ASSET_BASE}/ffmpeg-core.wasm`,
+  classWorkerURL: `${FFMPEG_ASSET_BASE}/worker.js`,
+} as const;
+
+function getErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return 'Unknown FFmpeg error';
+}
+
+/**
+ * Process a file through FFmpeg.wasm to convert to target format.
+ * Returns the processed Blob, or null if conversion failed or was aborted.
+ * Throws an Error with a meaningful message when initialization or conversion fails.
+ */
+export async function processWithFFmpeg(
+  file: File,
+  targetFormat: string,
+  sourceCategory: FileCategory,
+  onCanceled?: () => void,
+  onProgress?: (progress: number) => void,
+  signal?: AbortSignal
+): Promise<Blob | null> {
+  if (signal?.aborted) {
+    onCanceled?.();
+    return null;
+  }
+
+  const { FFmpeg } = await import('@ffmpeg/ffmpeg');
+  const ffmpeg = new FFmpeg();
+
+  let cancelCaught = false;
+  const abortHandler = () => {
+    cancelCaught = true;
+    try {
+      ffmpeg.terminate();
+    } catch {
+      // Ignore termination errors if already terminating
+    }
+  };
+
+  if (signal) {
+    signal.addEventListener('abort', abortHandler);
+  }
+
+  try {
+    // Load FFmpeg core + worker from local same-origin assets
+    try {
+      await ffmpeg.load(FFMPEG_LOAD_CONFIG);
+    } catch (err) {
+      if (cancelCaught) {
+        onCanceled?.();
+        return null;
+      }
+      console.error('Failed to load FFmpeg:', err);
+      throw new Error(`Failed to load FFmpeg engine: ${getErrorMessage(err)}`);
+    }
+
+    // Write input file to FFmpeg's virtual filesystem
+    const inputName = `${Date.now()}-${file.name}`;
+    await ffmpeg.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
+
+    // Build FFmpeg args
+    const args = buildFFmpegArgs(targetFormat, inputName, sourceCategory);
+
+    // Register FFmpeg progress event for real-time progress tracking
+    // FFmpeg.progress events provide progress (0-1) of completion
+    const progressHandler = (event: { progress: number }) => {
+      const percentage = Math.min(99, Math.round(event.progress * 100));
+      onProgress?.(percentage);
+    };
+    ffmpeg.on('progress', progressHandler);
+
+    try {
+      await ffmpeg.exec(args);
+
+      if (cancelCaught) {
+        onCanceled?.();
+        return null;
+      }
+    } catch (execErr) {
+      if (cancelCaught || (execErr as Error)?.name === 'AbortError') {
+        onCanceled?.();
+        return null;
+      }
+      throw execErr;
+    } finally {
+      // Remove progress listener on exec completion
+      ffmpeg.off('progress', progressHandler);
+    }
+
+    // Read the output file
+    const outputFilename = `output.${targetFormat}`;
+    const outputData = await ffmpeg.readFile(outputFilename);
+    const blob = new Blob([new Uint8Array(outputData as Uint8Array)], {
+      type: getMimeType(targetFormat),
+    });
+
+    // Report 100% only after successful read (signature validation happens in job.complete())
+    onProgress?.(100);
+    return blob;
+  } catch (err) {
+    console.error('FFmpeg conversion error:', getErrorMessage(err));
+    throw err instanceof Error ? err : new Error(getErrorMessage(err));
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', abortHandler);
+    }
+    try {
+      ffmpeg.terminate();
+    } catch {
+      // Ignore termination errors
+    }
+  }
+}
+
 // FFmpeg supported formats with their codecs
 // Based on @ffmpeg/core@0.12.10 codecs available in the bundled distribution
 export const FFmpegSupportedFormats = {
@@ -20,8 +152,8 @@ export const FFmpegSupportedFormats = {
     },
     webm: {
       displayName: 'WebM',
-      codecs: ['libvpx', 'libvpx-vp9'],
-      description: 'VP8/VP9 video + Vorbis/Opus audio in WebM container',
+      codecs: ['libvpx'],
+      description: 'VP8 video + Vorbis audio in WebM container',
     },
     mov: {
       displayName: 'MOV',
@@ -120,8 +252,9 @@ export function buildFFmpegArgs(
   }
 
   if (target === 'webm') {
-    // Try VP9 first, fallback to VP8
-    return ['-i', inputName, '-c:v', 'libvpx-vp9', '-c:a', 'libvorbis', '-y', `output.${target}`];
+    // VP8 (libvpx) is used instead of VP9: libvpx-vp9 is unstable in the
+    // @ffmpeg/core@0.12.10 wasm build and crashes mid-encode.
+    return ['-i', inputName, '-c:v', 'libvpx', '-c:a', 'libvorbis', '-y', `output.${target}`];
   }
 
   if (target === 'avi') {

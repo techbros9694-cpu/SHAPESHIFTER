@@ -10,6 +10,7 @@ interface UseFileDropOptions {
   acceptedTypes?: string[];
   maxFiles?: number;
   maxFileSize?: number;
+  initialFiles?: FileInfo[];
   onFilesChange?: (files: FileInfo[]) => void;
   onErrors?: (errors: string[]) => void;
 }
@@ -28,11 +29,12 @@ export function useFileDrop({
   acceptedTypes = [],
   maxFiles = 50,
   maxFileSize = 100 * 1024 * 1024,
+  initialFiles = [],
   onFilesChange,
   onErrors,
 }: UseFileDropOptions = {}): UseFileDropReturn {
   const [isDragActive, setIsDragActive] = useState(false);
-  const [files, setFiles] = useState<FileInfo[]>([]);
+  const [files, setFiles] = useState<FileInfo[]>(initialFiles);
   const [errors, setErrors] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 

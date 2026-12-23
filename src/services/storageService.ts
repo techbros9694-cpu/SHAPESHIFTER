@@ -11,13 +11,14 @@ export interface PersistentJobData {
   fileType: string;
   category: FileCategory;
   targetFormat: string;
-  status: 'queued' | 'processing' | 'paused' | 'completed' | 'failed' | 'recoverable';
+  status: 'queued' | 'processing' | 'paused' | 'completed' | 'failed' | 'canceled' | 'recoverable';
   progress: number;
   error?: string;
   fileBlob: Blob;
   outputBlob?: Blob;
   outputName?: string;
   createdAt: number;
+  completedAt?: number;
 }
 
 const DB_NAME = 'shapeshifter_db';

@@ -7,10 +7,12 @@
  *
  * Key design decisions:
  * 1. State lives in IndexedDB via storageService for persistence across reloads
- * 2. FFmpeg.wasm operations cannot truly be paused mid-execution; "pause" = cancel+queue for retry
- * 3. Active conversions survive SPA navigation because state is globally managed
- * 4. Queued jobs can be paused before they start processing
- * 5. Never reports a paused job as completed - always requires explicit resume/complete
+ * 2. Jobs run sequentially (FIFO) to keep FFmpeg.wasm memory usage stable
+ * 3. FFmpeg.wasm cannot truly be paused mid-execution; "pause" aborts the current
+ *    operation and allows resuming from the beginning with the preserved input file
+ * 4. Active conversions survive SPA navigation because state is globally managed
+ * 5. Queued jobs can be paused before they start processing
+ * 6. Completed/failed/canceled states are preserved across reloads
  */
 
 import {
@@ -20,11 +22,14 @@ import {
   clearAllStorage,
   PersistentJobData,
 } from './storageService';
-import { validateConversionSignature } from '../utils/ffmpegEngine';
+import { validateConversionSignature, processWithFFmpeg } from '../utils/ffmpegEngine';
 import { FileInfo } from '../types';
+import { getOutputFileName } from '../utils/fileUtils';
+import { useState, useEffect } from 'react';
 
 // Job status enumeration
-export type JobStatus = 'queued' | 'processing' | 'paused' | 'completed' | 'failed' | 'recoverable';
+export type JobStatus =
+  'queued' | 'processing' | 'paused' | 'completed' | 'failed' | 'canceled' | 'recoverable';
 
 /**
  * ConversionJob represents a single file conversion task
@@ -34,170 +39,134 @@ export class ConversionJob {
   file: File;
   fileInfo: FileInfo;
   targetFormat: string;
+  outputName: string;
   status: JobStatus;
   progress: number;
   error?: string;
+  createdAt: number;
   startTime: number;
   completedAt?: number;
   abortController: AbortController | null;
-  ffmpegPromise: Promise<Blob | null> | null;
-  onComplete?: (outputBlob: Blob | null) => void;
-  storedBlob?: Blob; // For pausing/resuming: store intermediate result
+  storedBlob?: Blob; // Output of a completed conversion
+  private downloadUrl: string | null = null;
+  private downloadUrlBlob: Blob | null = null;
+  onStatusChange?: (job: ConversionJob) => void;
+  removed = false;
 
   constructor(id: string, file: File, fileInfo: FileInfo, targetFormat: string) {
     this.id = id;
     this.file = file;
     this.fileInfo = fileInfo;
     this.targetFormat = targetFormat;
+    this.outputName = getOutputFileName(file.name, targetFormat);
     this.status = 'queued';
     this.progress = 0;
     this.error = undefined;
-    this.startTime = Date.now();
-    this.abortController = new AbortController();
-    this.ffmpegPromise = null;
+    this.createdAt = Date.now();
+    this.startTime = this.createdAt;
+    this.abortController = null;
   }
 
   /**
-   * Start the conversion process
+   * Execute one conversion attempt. Queue ordering is controlled by ConversionManager.
    */
   async start(): Promise<void> {
-    if (this.status !== 'queued') {
-      console.warn(`Job ${this.id} is not in queued state, current: ${this.status}`);
+    if (this.status !== 'queued' || this.removed) {
       return;
     }
 
     this.status = 'processing';
     this.startTime = Date.now();
     this.progress = 0;
-
-    // Save initial state to storage
-    await this.persistState();
-  }
-
-  /**
-   * Pause the conversion
-   * NOTE: FFmpeg.wasm cannot truly pause mid-execution.
-   * This aborts the running FFmpeg process and marks the job as paused,
-   * allowing the user to resume from the beginning later.
-   * Returns true if pause was initiated, false if job wasn't processing.
-   */
-  async pause(): Promise<boolean> {
-    if (this.status !== 'processing') {
-      console.warn(`Job ${this.id} cannot be paused, current status: ${this.status}`);
-      return false;
-    }
-
-    // Cancel the running FFmpeg execution
-    this.abortController?.abort();
-
-    // Mark as paused - not completed
-    this.status = 'paused';
-    this.progress = Math.min(100, (Date.now() - this.startTime) / 100);
-
-    // Persist the paused state
-    await this.persistState();
-
-    console.log(`Job ${this.id} paused (FFmpeg execution aborted, resume from beginning)`);
-    return true;
-  }
-
-  /**
-   * Resume the conversion from the beginning
-   * Since FFmpeg.wasm doesn't support mid-stream checkpointing,
-   * resume always starts from the beginning.
-   * Returns true if resume was initiated, false if job wasn't paused.
-   */
-  async resume(): Promise<boolean> {
-    if (this.status !== 'paused') {
-      console.warn(`Job ${this.id} cannot be resumed, current status: ${this.status}`);
-      return false;
-    }
-
-    // Reset to queued state and start fresh
-    this.status = 'queued';
-    this.progress = 0;
+    this.error = undefined;
     this.abortController = new AbortController();
-    this.ffmpegPromise = null;
 
-    // Persist the queued state
     await this.persistState();
+    this.onStatusChange?.(this);
 
-    // Trigger the start
-    await this.start();
-    return true;
-  }
-
-  /**
-   * Cancel the conversion and clean up
-   */
-  async cancel(): Promise<void> {
-    if (this.status === 'completed' || this.status === 'failed') {
+    // Job may have been paused, canceled or removed while persisting
+    if (this.removed || this.status !== 'processing') {
       return;
     }
 
-    this.abortController?.abort();
+    try {
+      const blob = await processWithFFmpeg(
+        this.file,
+        this.targetFormat,
+        this.fileInfo.category,
+        () => {
+          // Cancellation is handled via the job status check below
+        },
+        progress => {
+          if (this.removed || this.status !== 'processing') return;
+          this.progress = progress;
+          this.onStatusChange?.(this);
+        },
+        this.abortController.signal
+      );
 
-    this.status = 'failed';
-    this.error = 'Conversion canceled by user';
-    this.progress = 0;
+      if (this.removed || this.status !== 'processing') {
+        // Job was paused, canceled or removed during FFmpeg execution
+        return;
+      }
 
-    await this.persistState();
+      if (blob) {
+        await this.complete(blob);
+      } else {
+        await this.fail('Conversion failed or was canceled');
+      }
+    } catch (err) {
+      if (this.removed || this.status !== 'processing') {
+        // Aborted on purpose; do not overwrite paused/canceled state
+        return;
+      }
+      console.error(`Conversion job ${this.id} failed:`, err);
+      await this.fail((err as Error)?.message || 'An unexpected error occurred during conversion');
+    }
   }
 
   /**
    * Complete the conversion successfully
    */
   async complete(outputBlob: Blob | null): Promise<void> {
-    if (this.status === 'completed' || this.status === 'failed') {
+    if (this.removed || this.status !== 'processing') {
       return;
     }
 
-    // Validate the output blob is a genuine conversion, not original bytes
     if (outputBlob) {
       const sigValidation = await validateConversionSignature(outputBlob, this.targetFormat);
-      if (!sigValidation.valid) {
-        // Output doesn't match expected format - mark as failed
-        this.status = 'failed';
-        this.error = sigValidation.error || 'Output signature validation failed';
-        await this.persistState();
-        console.error(`Job ${this.id}: Output signature invalid - ${this.error}`);
+      if (this.removed || this.status !== 'processing') {
         return;
       }
+      if (!sigValidation.valid) {
+        await this.fail(sigValidation.error || 'Output signature validation failed');
+        return;
+      }
+      this.revokeDownloadUrl();
+      this.storedBlob = outputBlob;
     }
 
     this.status = 'completed';
     this.progress = 100;
     this.completedAt = Date.now();
-
-    // Store the output blob for later download
-    if (outputBlob) {
-      this.storedBlob = outputBlob;
-    }
+    this.error = undefined;
 
     await this.persistState();
-
-    // Execute completion callback if provided
-    if (this.onComplete) {
-      this.onComplete(outputBlob);
-    }
-
-    console.log(`Job ${this.id} completed successfully`);
+    this.onStatusChange?.(this);
   }
 
   /**
-   * Fail the conversion with an error
+   * Fail the conversion
    */
   async fail(error: string): Promise<void> {
+    if (this.removed || this.status !== 'processing') return;
+
     this.status = 'failed';
     this.error = error;
     this.progress = 0;
+
     await this.persistState();
-
-    if (this.onComplete) {
-      this.onComplete(null);
-    }
-
-    console.error(`Job ${this.id} failed: ${error}`);
+    this.onStatusChange?.(this);
   }
 
   /**
@@ -216,10 +185,44 @@ export class ConversionJob {
       error: this.error,
       fileBlob: this.file,
       outputBlob: this.storedBlob,
-      createdAt: this.startTime,
+      outputName: this.outputName,
+      createdAt: this.createdAt,
+      completedAt: this.completedAt,
     };
 
     await saveJobToStorage(jobData);
+  }
+
+  /**
+   * Output file name derived from the original file and target format
+   */
+  getOutputFileName(): string {
+    return this.outputName || getOutputFileName(this.file.name, this.targetFormat);
+  }
+
+  /**
+   * Object URL for the completed output blob (cached, revoked on cleanup)
+   */
+  getDownloadUrl(): string | null {
+    if (!this.storedBlob) return null;
+    if (this.downloadUrl && this.downloadUrlBlob === this.storedBlob) {
+      return this.downloadUrl;
+    }
+    this.revokeDownloadUrl();
+    this.downloadUrlBlob = this.storedBlob;
+    this.downloadUrl = URL.createObjectURL(this.storedBlob);
+    return this.downloadUrl;
+  }
+
+  /**
+   * Release the cached download object URL
+   */
+  revokeDownloadUrl(): void {
+    if (this.downloadUrl) {
+      URL.revokeObjectURL(this.downloadUrl);
+    }
+    this.downloadUrl = null;
+    this.downloadUrlBlob = null;
   }
 
   /**
@@ -232,6 +235,7 @@ export class ConversionJob {
       paused: 'Paused',
       completed: 'Completed',
       failed: 'Failed',
+      canceled: 'Canceled',
       recoverable: 'Recoverable',
     };
     return statusMap[this.status] || this.status;
@@ -242,11 +246,12 @@ export class ConversionJob {
    */
   getStatusColor(): string {
     const colorMap: Record<JobStatus, string> = {
-      queued: 'bg-gray-200 text-gray-600',
+      queued: 'bg-neutral-200 text-neutral-700',
       processing: 'bg-blue-500 text-white',
       paused: 'bg-yellow-500 text-neutral-950',
       completed: 'bg-green-500 text-white',
       failed: 'bg-red-500 text-white',
+      canceled: 'bg-neutral-400 text-white',
       recoverable: 'bg-purple-500 text-white',
     };
     return colorMap[this.status] || colorMap.queued;
@@ -260,13 +265,13 @@ export class ConversionJob {
 export class ConversionManager {
   private static instance: ConversionManager;
   private jobs: Map<string, ConversionJob> = new Map();
-  // Map event name to array of listener callbacks
-  private eventListeners: Map<string, Function[]> = new Map();
+  private queue: string[] = [];
+  private activeJobId: string | null = null;
+  private isDrainingQueue = false;
+  private eventListeners: Map<string, Array<(data: unknown) => void>> = new Map();
 
   private constructor() {
-    // Load any recovered jobs from storage on initialization
-    this.recoverJobsFromStorage().then(() => {
-      // Fire recovery complete event
+    void this.recoverJobsFromStorage().then(() => {
       this.fireEvent('recoveryComplete', this.getAllJobs());
     });
   }
@@ -282,43 +287,72 @@ export class ConversionManager {
   }
 
   /**
-   * Recover jobs from IndexedDB storage on app start
+   * Recover jobs from IndexedDB storage on app start.
+   * Completed, failed and canceled jobs keep their final state; interrupted
+   * jobs return to queued/paused and are not auto-started until the user asks.
    */
   private async recoverJobsFromStorage(): Promise<void> {
     try {
       const storedJobs = await getJobsFromStorage();
+      storedJobs.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
       for (const stored of storedJobs) {
-        if (stored.fileBlob) {
-          // Reconstruct File from stored Blob
-          const file = new File([stored.fileBlob], stored.fileName, {
-            type: stored.fileType || 'application/octet-stream',
-            lastModified: stored.createdAt,
-          });
+        if (!stored.fileBlob) continue;
 
-          const fileInfo: FileInfo = {
-            id: stored.id,
-            file,
-            name: stored.fileName,
-            size: stored.fileSize,
-            type: stored.fileType || 'application/octet-stream',
-            lastModified: stored.createdAt,
-            category: stored.category,
-          };
+        const file = new File([stored.fileBlob], stored.fileName, {
+          type: stored.fileType || 'application/octet-stream',
+          lastModified: stored.createdAt,
+        });
 
-          const job = new ConversionJob(stored.id, file, fileInfo, stored.targetFormat);
-          job.status = stored.status === 'processing' || stored.status === 'paused' || stored.status === 'queued' ? 'recoverable' : stored.status;
-          job.progress = stored.progress || 0;
-          job.error = stored.error;
-          if (stored.outputBlob) {
-            job.storedBlob = stored.outputBlob;
-          }
+        const fileInfo: FileInfo = {
+          id: stored.id,
+          file,
+          name: stored.fileName,
+          size: stored.fileSize,
+          type: stored.fileType || 'application/octet-stream',
+          lastModified: stored.createdAt,
+          category: stored.category,
+        };
 
-          this.jobs.set(stored.id, job);
+        const job = new ConversionJob(stored.id, file, fileInfo, stored.targetFormat);
+        job.createdAt = stored.createdAt || job.createdAt;
+        job.outputName =
+          stored.outputName || getOutputFileName(stored.fileName, stored.targetFormat);
+        job.progress = stored.progress || 0;
+        job.error = stored.error;
+        job.completedAt = stored.completedAt;
+        if (stored.outputBlob) {
+          job.storedBlob = stored.outputBlob;
+        }
 
-          // Update stored status to recoverable if interrupted
-          if (stored.status === 'paused' || stored.status === 'processing' || stored.status === 'queued') {
-            await job.persistState();
-          }
+        switch (stored.status) {
+          case 'completed':
+            job.status = 'completed';
+            job.progress = 100;
+            break;
+          case 'paused':
+            job.status = 'paused';
+            break;
+          case 'failed':
+            job.status = 'failed';
+            break;
+          case 'canceled':
+            job.status = 'canceled';
+            break;
+          case 'queued':
+          case 'processing':
+          case 'recoverable':
+          default:
+            job.status = 'queued';
+            break;
+        }
+
+        job.onStatusChange = j => this.fireEvent('jobStatusChange', j);
+        this.jobs.set(stored.id, job);
+
+        // Interrupted jobs are queued again after reload; persist that fact
+        if (stored.status === 'processing' || stored.status === 'recoverable') {
+          await job.persistState();
         }
       }
     } catch (err) {
@@ -333,33 +367,26 @@ export class ConversionManager {
     event: 'jobStatusChange' | 'jobComplete' | 'jobFailed' | 'jobPaused',
     callback: (job: ConversionJob) => void
   ): () => void;
-  public on(
-    event: 'recoveryComplete',
-    callback: (jobs: ConversionJob[]) => void
-  ): () => void;
-  public on(
-    event: string,
-    callback: Function
-  ): () => void {
+  public on(event: 'recoveryComplete', callback: (jobs: ConversionJob[]) => void): () => void;
+  public on(event: string, callback: (...args: never[]) => void): () => void {
     if (!this.eventListeners.has(event)) {
       this.eventListeners.set(event, []);
     }
-    this.eventListeners.get(event)!.push(callback);
+    this.eventListeners.get(event)!.push(callback as unknown as (data: unknown) => void);
 
-    // Return unsubscribe function
     return () => {
-      const listeners = this.eventListeners.get(event)!;
-      this.eventListeners.set(event, listeners.filter(cb => cb !== callback));
+      const listeners = this.eventListeners.get(event) || [];
+      this.eventListeners.set(
+        event,
+        listeners.filter(cb => cb !== callback)
+      );
     };
   }
 
   /**
    * Fire an event to all listeners
    */
-  private fireEvent(
-    event: string,
-    data?: any
-  ): void {
+  private fireEvent(event: string, data?: unknown): void {
     const listeners = this.eventListeners.get(event) || [];
     for (const listener of listeners) {
       try {
@@ -371,20 +398,75 @@ export class ConversionManager {
   }
 
   /**
-   * Create a new conversion job
+   * Add a job to the processing queue and start draining if idle.
+   */
+  private enqueueJob(id: string, front = false): void {
+    this.queue = this.queue.filter(queuedId => queuedId !== id);
+    if (front) {
+      this.queue.unshift(id);
+    } else {
+      this.queue.push(id);
+    }
+    void this.drainQueue();
+  }
+
+  /**
+   * Process queued jobs strictly one at a time.
+   */
+  private async drainQueue(): Promise<void> {
+    if (this.isDrainingQueue) return;
+    this.isDrainingQueue = true;
+
+    try {
+      while (!this.activeJobId) {
+        let next: ConversionJob | undefined;
+        while (this.queue.length > 0) {
+          const nextId = this.queue.shift()!;
+          const candidate = this.jobs.get(nextId);
+          if (candidate && candidate.status === 'queued') {
+            next = candidate;
+            break;
+          }
+        }
+        if (!next) break;
+
+        this.activeJobId = next.id;
+        await next.start();
+
+        if (next.status === 'completed') {
+          this.fireEvent('jobComplete', next);
+        } else if (next.status === 'failed') {
+          this.fireEvent('jobFailed', next);
+        }
+
+        if (this.activeJobId === next.id) {
+          this.activeJobId = null;
+        }
+      }
+    } finally {
+      this.isDrainingQueue = false;
+    }
+  }
+
+  /**
+   * Create a new conversion job and queue it for sequential processing.
+   * If a job already exists for this file, the existing job is returned.
    */
   public createJob(file: File, fileInfo: FileInfo, targetFormat: string): ConversionJob {
-    const id = `${file.name}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    const id = fileInfo.id;
+    const existing = this.jobs.get(id);
+    if (existing) {
+      return existing;
+    }
+
     const job = new ConversionJob(id, file, fileInfo, targetFormat);
+    job.onStatusChange = j => this.fireEvent('jobStatusChange', j);
 
     this.jobs.set(id, job);
-
-    // Persist the new job to storage
     job.persistState().catch(err => console.error(`Failed to persist new job ${id}:`, err));
-
-    // Fire job created event
     this.fireEvent('jobStatusChange', job);
 
+    this.enqueueJob(id);
     return job;
   }
 
@@ -396,68 +478,158 @@ export class ConversionManager {
   }
 
   /**
-   * Get all current jobs
+   * Get all current jobs ordered by creation time
    */
   public getAllJobs(): ConversionJob[] {
-    return Array.from(this.jobs.values());
+    return Array.from(this.jobs.values()).sort((a, b) => a.createdAt - b.createdAt);
   }
 
   /**
    * Get all jobs by status
    */
   public getJobsByStatus(status: JobStatus): ConversionJob[] {
-    return Array.from(this.jobs.values()).filter(job => job.status === status);
+    return this.getAllJobs().filter(job => job.status === status);
   }
 
   /**
-   * Pause a running job
-   * Returns true if pause was initiated, false if job wasn't processing
+   * Whether a job is currently waiting in the live queue or actively processing
+   */
+  public isJobScheduled(id: string): boolean {
+    return this.activeJobId === id || this.queue.includes(id);
+  }
+
+  /**
+   * Start a specific queued job (used for recovered/idle queued jobs).
+   */
+  public startJob(id: string): Promise<boolean> {
+    const job = this.jobs.get(id);
+    if (!job || job.status !== 'queued') return Promise.resolve(false);
+    this.enqueueJob(id);
+    return Promise.resolve(true);
+  }
+
+  /**
+   * Start every queued job that is not already scheduled.
+   */
+  public startAllQueued(): number {
+    let count = 0;
+    for (const job of this.getAllJobs()) {
+      if (job.status === 'queued' && !this.isJobScheduled(job.id)) {
+        this.queue.push(job.id);
+        count++;
+      }
+    }
+    if (count > 0) {
+      void this.drainQueue();
+    }
+    return count;
+  }
+
+  /**
+   * Pause a running or queued job. Progress of a running job is preserved.
    */
   public async pauseJob(id: string): Promise<boolean> {
     const job = this.jobs.get(id);
-    if (!job) {
-      console.warn(`Job ${id} not found`);
-      return false;
-    }
+    if (!job) return false;
 
-    const canPause = await job.pause();
-    if (canPause) {
+    if (job.status === 'queued') {
+      this.queue = this.queue.filter(queuedId => queuedId !== id);
+      job.status = 'paused';
+      await job.persistState();
+      job.onStatusChange?.(job);
       this.fireEvent('jobPaused', job);
+      return true;
     }
-    return canPause;
+
+    if (job.status === 'processing') {
+      job.status = 'paused';
+      job.abortController?.abort();
+      await job.persistState();
+      job.onStatusChange?.(job);
+      this.fireEvent('jobPaused', job);
+      return true;
+    }
+
+    return false;
   }
 
   /**
-   * Resume a paused job
-   * Returns true if resume was initiated
+   * Resume a paused job (restarts from the beginning; FFmpeg.wasm has no checkpoints)
    */
-  public async resumeJob(id: string): Promise<boolean> {
+  public async resumeJob(id: string, targetFormat?: string): Promise<boolean> {
     const job = this.jobs.get(id);
-    if (!job) {
-      console.warn(`Job ${id} not found`);
-      return false;
+    if (!job || job.status !== 'paused') return false;
+
+    if (targetFormat) {
+      const normalized = targetFormat.toLowerCase();
+      if (normalized !== job.targetFormat) {
+        job.targetFormat = normalized;
+        job.outputName = getOutputFileName(job.file.name, normalized);
+      }
     }
 
-    const canResume = await job.resume();
-    if (canResume) {
-      // Fire status change events
-      this.fireEvent('jobStatusChange', job);
-    }
-    return canResume;
+    job.status = 'queued';
+    job.progress = 0;
+    job.error = undefined;
+    job.abortController = null;
+
+    await job.persistState();
+    job.onStatusChange?.(job);
+    this.enqueueJob(id);
+    return true;
   }
 
   /**
-   * Cancel a job
+   * Cancel a job. Canceled jobs remain in the list and can be retried or removed.
    */
   public async cancelJob(id: string): Promise<boolean> {
     const job = this.jobs.get(id);
-    if (!job) {
-      console.warn(`Job ${id} not found`);
+    if (!job) return false;
+    if (job.status === 'completed' || job.status === 'failed' || job.status === 'canceled') {
       return false;
     }
 
-    await job.cancel();
-    this.fireEvent('jobFailed', job);
+    this.queue = this.queue.filter(queuedId => queuedId !== id);
+    const wasProcessing = job.status === 'processing';
+    job.status = 'canceled';
+    job.error = 'Conversion canceled';
+    job.progress = 0;
+    if (wasProcessing) {
+      job.abortController?.abort();
+    }
+
+    await job.persistState();
+    job.onStatusChange?.(job);
+    return true;
+  }
+
+  /**
+   * Retry a failed/canceled/completed job, optionally with a new target format.
+   */
+  public async retryJob(id: string, targetFormat?: string): Promise<boolean> {
+    const job = this.jobs.get(id);
+    if (!job) return false;
+    if (job.status === 'processing' || job.status === 'queued') return false;
+
+    if (targetFormat) {
+      const normalized = targetFormat.toLowerCase();
+      if (normalized !== job.targetFormat) {
+        job.targetFormat = normalized;
+        job.outputName = getOutputFileName(job.file.name, normalized);
+      }
+    }
+
+    job.status = 'queued';
+    job.progress = 0;
+    job.error = undefined;
+    job.completedAt = undefined;
+    job.revokeDownloadUrl();
+    job.storedBlob = undefined;
+    job.abortController = null;
+
+    await job.persistState();
+    job.onStatusChange?.(job);
+    this.enqueueJob(id);
     return true;
   }
 
@@ -466,63 +638,92 @@ export class ConversionManager {
    */
   public async completeJob(id: string, outputBlob: Blob | null): Promise<boolean> {
     const job = this.jobs.get(id);
-    if (!job) {
-      console.warn(`Job ${id} not found`);
-      return false;
-    }
+    if (!job) return false;
 
     await job.complete(outputBlob);
-    this.fireEvent('jobStatusChange', job);
-    this.fireEvent('jobComplete', job);
-
-    // Clean up completed job from in-memory map after a delay
-    // (keep it for recovery but don't block memory)
-    setTimeout(() => {
-      this.jobs.delete(id);
-    }, 30000);
-
     return true;
   }
 
   /**
-   * Remove a job from the manager
+   * Remove a job from the manager (aborting it if it is still active)
    */
-  public removeJob(id: string): void {
+  public removeJob(id: string): Promise<void> {
     const job = this.jobs.get(id);
+    if (!job) return Promise.resolve();
+
+    job.removed = true;
+    this.queue = this.queue.filter(queuedId => queuedId !== id);
+    if (job.status === 'processing') {
+      job.status = 'canceled';
+      job.abortController?.abort();
+    }
+    job.revokeDownloadUrl();
     this.jobs.delete(id);
     deleteJobFromStorage(id).catch(err =>
       console.error(`Failed to delete job ${id} from storage:`, err)
     );
-    this.fireEvent('jobStatusChange', job || ({} as ConversionJob));
+    this.fireEvent('jobStatusChange', job);
+    this.fireEvent('recoveryComplete', this.getAllJobs());
+    return Promise.resolve();
   }
 
   /**
-   * Clear all jobs and storage (for app reset / cleanup)
+   * Remove all completed jobs
+   */
+  public clearCompleted(): number {
+    const completed = this.getJobsByStatus('completed');
+    for (const job of completed) {
+      job.revokeDownloadUrl();
+      this.jobs.delete(job.id);
+      deleteJobFromStorage(job.id).catch(err =>
+        console.error(`Failed to delete job ${job.id} from storage:`, err)
+      );
+    }
+    if (completed.length > 0) {
+      this.fireEvent('recoveryComplete', this.getAllJobs());
+    }
+    return completed.length;
+  }
+
+  /**
+   * Clear all jobs and storage, aborting anything currently running
    */
   public async clearAll(): Promise<void> {
-    // Cancel all active jobs first
-    const activeJobs = this.getJobsByStatus('processing');
-    for (const job of activeJobs) {
-      await job.cancel();
+    for (const job of this.jobs.values()) {
+      job.removed = true;
+      if (job.status === 'processing') {
+        job.abortController?.abort();
+      }
+      job.revokeDownloadUrl();
+      job.status = 'canceled';
     }
-
-    // Clear all storage
+    this.queue = [];
     await clearAllStorage();
-
-    // Clear in-memory jobs
     this.jobs.clear();
-
-    // Fire events
-    this.fireEvent('recoveryComplete', this.getAllJobs());
+    this.fireEvent('recoveryComplete', []);
   }
 }
 
 /**
- * Hook for React components to use the ConversionManager
- * Provides React-friendly access to conversion state and controls
+ * Hook for React components to use the ConversionManager.
+ * Reactive: re-renders on job status changes and recovery completion.
  */
 export function useConversionManager() {
   const manager = ConversionManager.getInstance();
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    const unsubStatus = manager.on('jobStatusChange', () => {
+      setTick(tick => tick + 1);
+    });
+    const unsubRecovery = manager.on('recoveryComplete', () => {
+      setTick(tick => tick + 1);
+    });
+    return () => {
+      unsubStatus();
+      unsubRecovery();
+    };
+  }, [manager]);
 
   return {
     // State
@@ -533,16 +734,21 @@ export function useConversionManager() {
       paused: manager.getJobsByStatus('paused'),
       completed: manager.getJobsByStatus('completed'),
       failed: manager.getJobsByStatus('failed'),
+      canceled: manager.getJobsByStatus('canceled'),
     },
     // Actions
-    createJob: (file: File, fileInfo: FileInfo, targetFormat: string) => {
-      return manager.createJob(file, fileInfo, targetFormat);
-    },
+    createJob: (file: File, fileInfo: FileInfo, targetFormat: string) =>
+      manager.createJob(file, fileInfo, targetFormat),
+    startJob: (id: string) => manager.startJob(id),
+    startAllQueued: () => manager.startAllQueued(),
+    isJobScheduled: (id: string) => manager.isJobScheduled(id),
     pauseJob: (id: string) => manager.pauseJob(id),
-    resumeJob: (id: string) => manager.resumeJob(id),
+    resumeJob: (id: string, targetFormat?: string) => manager.resumeJob(id, targetFormat),
     cancelJob: (id: string) => manager.cancelJob(id),
+    retryJob: (id: string, targetFormat?: string) => manager.retryJob(id, targetFormat),
     completeJob: (id: string, outputBlob: Blob | null) => manager.completeJob(id, outputBlob),
     removeJob: (id: string) => manager.removeJob(id),
+    clearCompleted: () => manager.clearCompleted(),
     clearAll: () => manager.clearAll(),
     getJob: (id: string) => manager.getJob(id),
     // Events

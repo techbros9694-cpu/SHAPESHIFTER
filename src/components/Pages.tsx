@@ -9,251 +9,44 @@
  * - Navigation cancellation handling (conversions survive page switches)
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import { DropZone } from './DropZone';
 import { CategoryGrid } from './CategoryCard';
-import {
-  CATEGORIES,
-  formatFileSize,
-  getCompatibleFormats,
-  getSupportedSources,
-  validateFile,
-  validateOutputSignature,
-} from '../utils/fileUtils';
+import { JobQueuePanel } from './JobQueuePanel';
+import { JobActions, JobProgressBar, JobStatusBadge } from './JobControls';
+import { CATEGORIES, formatFileSize, getCompatibleFormats } from '../utils/fileUtils';
 import { FileInfo, FileCategory } from '../types';
 import { useConversionManager } from '../services/ConversionManager';
+import type { ConversionJob } from '../services/ConversionManager';
 
 // FFmpeg.wasm integration
 // @ffmpeg/ffmpeg provides the wrapper API; @ffmpeg/core provides the single-threaded Wasm binary
 // See: https://ffmpegwasm.netlify.app/docs/quickstart
 // @ffmpeg/ffmpeg@0.12.15 (MIT licensed) wraps @ffmpeg/core@0.12.10 (GPL-2.0-or-later)
 
-/**
- * Process a file through FFmpeg.wasm to convert to target format.
- * Returns the processed Blob, or null if conversion failed or was aborted.
- *
- * Supported conversions (Phase 1 scope - video + audio only):
- *   Video: mp4→webm/mp4/mov/mkv/avi, mov→mp4
- *   Audio: mp3→wav, wav→mp3, aac→mp3, etc.
- *
- * Cancellation: AbortController signal passed to ffmpeg.exec(). Both the exec
- * reject AND ffmpeg.terminate() are needed for reliable cancellation.
- * NOTE: FFmpeg.wasm cannot truly pause mid-execution.
- * "Pause" = abort the running FFmpeg process, mark job as paused,
- * allow user to resume from the beginning later.
- */
-async function processWithFFmpeg(
-  file: File,
-  targetFormat: string,
-  onCanceled?: () => void,
-  signal?: AbortSignal
-): Promise<Blob | null> {
-  const { FFmpeg } = await import('@ffmpeg/ffmpeg');
-  const ffmpeg = new FFmpeg();
-  await ffmpeg.load();
-
-  try {
-    // Write input file to FFmpeg's virtual filesystem
-    const inputName = `${Date.now()}-${file.name}`;
-    await ffmpeg.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
-
-    // Build FFmpeg args based on target format
-    // FFmpeg uses: ffmpeg -i input output
-    // Only supported formats from the compatibility matrix are passed to FFmpeg
-    let args: string[];
-
-    if (targetFormat === 'mp4') {
-      args = ['-i', inputName, '-c:v', 'libx264', '-c:a', 'aac', '-y', 'output.mp4'];
-    } else if (targetFormat === 'webm') {
-      args = ['-i', inputName, '-c:v', 'libvpx', '-c:a', 'libvorbis', '-y', 'output.webm'];
-    } else if (targetFormat === 'mp3') {
-      args = ['-i', inputName, '-vn', '-c:a', 'libmp3lame', '-y', 'output.mp3'];
-    } else if (targetFormat === 'wav') {
-      args = ['-i', inputName, '-c:a', 'pcm_s16le', '-y', 'output.wav'];
-    } else if (targetFormat === 'aac') {
-      args = ['-i', inputName, '-c:a', 'aac', '-y', 'output.aac'];
-    } else if (targetFormat === 'flac') {
-      args = ['-i', inputName, '-c:a', 'flac', '-y', 'output.flac'];
-    } else if (targetFormat === 'ogg') {
-      args = ['-i', inputName, '-c:a', 'libvorbis', '-y', 'output.ogg'];
-    } else {
-      // Unsupported format — fallback with copy
-      args = ['-i', inputName, '-c', 'copy', '-y', `output.${targetFormat}`];
-    }
-
-    // Execute with cancellation support via AbortController
-    // Pass signal to exec; exec rejects on abort, but we also need terminate() for reliable cancel
-    let cancelCaught = false;
-    const abortHandler = () => {
-      cancelCaught = true;
-      ffmpeg.terminate();
-    };
-
-    if (signal) {
-      signal.addEventListener('abort', abortHandler);
-    }
-
-    try {
-      await ffmpeg.exec(args);
-      // Check if cancellation happened during exec
-      if (cancelCaught) {
-        onCanceled?.();
-        return null;
-      }
-    } catch (execErr) {
-      if ((execErr as Error)?.name === 'AbortError') {
-        onCanceled?.();
-        return null;
-      }
-      throw execErr;
-    } finally {
-      if (signal) {
-        signal.removeEventListener('abort', abortHandler);
-      }
-    }
-
-    // Read the output file as Blob
-    try {
-      const outputData = await ffmpeg.readFile(`output.${targetFormat}`);
-      const blob = new Blob([new Uint8Array(outputData as Uint8Array)], {
-        type:
-          targetFormat === 'mp3'
-            ? 'audio/mpeg'
-            : targetFormat === 'wav'
-              ? 'audio/wav'
-              : targetFormat === 'aac'
-                ? 'audio/aac'
-                : targetFormat === 'flac'
-                  ? 'audio/flac'
-                  : targetFormat === 'ogg'
-                    ? 'audio/ogg'
-                    : targetFormat === 'mp4'
-                      ? 'video/mp4'
-                      : targetFormat === 'webm'
-                        ? 'video/webm'
-                        : targetFormat === 'mov'
-                          ? 'video/quicktime'
-                          : `application/${targetFormat}`,
-      });
-      return blob;
-    } catch (readErr) {
-      console.error('FFmpeg read error:', (readErr as Error)?.message || readErr);
-      return null;
-    }
-  } catch (err) {
-    console.error('FFmpeg conversion error:', (err as Error)?.message || err);
-    return null;
-  } finally {
-    ffmpeg.terminate();
-  }
+interface HomePageProps {
+  onNavigate: (page: string) => void;
+  files?: FileInfo[];
+  onFilesChange?: (files: FileInfo[]) => void;
 }
 
-/**
- * Format conversion button component with Pause/Resume support
- */
-interface FormatButtonProps {
-  format: string;
-  targetFormat: string;
-  setTargetFormat: (fmt: string) => void;
-  category?: FileCategory | undefined;
-  job: import('../services/ConversionManager').ConversionJob | null;
-  file: File;
-}
+export function HomePage({ onNavigate, files: externalFiles, onFilesChange }: HomePageProps) {
+  const { allJobs, createJob, startJob, resumeJob, retryJob, getJob, isJobScheduled } =
+    useConversionManager();
 
-/**
- * Convert button with pause/resume integration
- */
-function FormatControlButton({
-  format,
-  targetFormat,
-  setTargetFormat,
-  job,
-  file,
-}: FormatButtonProps) {
-  const { pauseJob, resumeJob } = useConversionManager();
-
-  const handleFormatSelect = useCallback((format: string) => {
-    setTargetFormat(format);
-  }, []);
-
-  // If there's an active job for this file format, show pause/resume instead of convert
-  if (job && job.status === 'processing') {
-    return (
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-neutral-600">
-          Converting to {format.toUpperCase()}...
-        </span>
-        <button
-          type="button"
-          onClick={() => void pauseJob(job.id)}
-          className="px-2 py-1 text-xs text-white bg-yellow-400 rounded hover:bg-yellow-300 transition-colors"
-          title="Pause"
-        >
-          ⏸️
-        </button>
-      </div>
-    );
-  }
-
-  if (job && job.status === 'paused') {
-    return (
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-neutral-600">Paused at {job.progress}%</span>
-        <button
-          type="button"
-          onClick={() => void resumeJob(job.id)}
-          className="px-2 py-1 text-xs text-white bg-green-500 rounded hover:bg-green-400 transition-colors"
-          title="Resume"
-        >
-          ▶️
-        </button>
-      </div>
-    );
-  }
-
-  // Default: show format selection button
-  return (
-    <button
-      type="button"
-      onClick={() => setTargetFormat(format)}
-      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-        targetFormat === format
-          ? 'bg-primary-600 text-white shadow-sm ring-2 ring-primary-400 ring-offset-1'
-          : 'bg-white text-neutral-700 border border-neutral-200 hover:border-primary-300'
-      }`}
-    >
-      {targetFormat === format ? `✓ Selected (${format.toUpperCase()})` : format.toUpperCase()}
-    </button>
-  );
-}
-
-export function HomePage({ onNavigate }: { onNavigate: (page: string) => void }) {
-  const {
-    // State from ConversionManager
-    createJob,
-    pauseJob,
-    resumeJob,
-    completeJob,
-    getJob,
-    // Events
-    onJobStatusChange,
-  } = useConversionManager();
-
-  const [files, setFiles] = useState<FileInfo[]>([]);
+  const [internalFiles, setInternalFiles] = useState<FileInfo[]>([]);
   const [activeCategory, setActiveCategory] = useState<FileCategory | undefined>(undefined);
   const [targetFormat, setTargetFormat] = useState<string>('');
+  const [jobError, setJobError] = useState<string>('');
 
-  useEffect(() => {
-    // Subscribe to job status changes globally
-    const unsub = onJobStatusChange(job => {
-      console.log(`Job ${job.id} status: ${job.getStatusDisplay()}`);
-    });
-
-    return () => unsub();
-  }, [onJobStatusChange]);
+  const selectedFiles = externalFiles ?? internalFiles;
 
   const handleFilesSelected = (newFiles: FileInfo[]) => {
-    setFiles(newFiles);
+    if (onFilesChange) {
+      onFilesChange(newFiles);
+    } else {
+      setInternalFiles(newFiles);
+    }
   };
 
   const handleCategorySelect = (category: FileCategory) => {
@@ -261,89 +54,129 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
     setTargetFormat('');
   };
 
+  // Selected files plus any recovered/persisted jobs from the manager
+  const displayFiles = useMemo(() => {
+    const combined = [...selectedFiles];
+    for (const job of allJobs) {
+      if (!combined.some(f => f.id === job.id)) {
+        combined.push(job.fileInfo);
+      }
+    }
+    return combined;
+  }, [selectedFiles, allJobs]);
+
   const getCategoryFiles = (category: FileCategory): FileInfo[] => {
-    return files.filter(f => f.category === category);
+    return displayFiles.filter(f => f.category === category);
   };
 
   // Handle convert button click for a file
   const handleConvertClick = useCallback(
     async (file: FileInfo) => {
-      // 1. Ensure target format is selected
+      setJobError('');
       if (!targetFormat) {
-        alert('Please select a target format first.');
+        setJobError('Please select a target format first.');
         return;
       }
 
-      // Check if there's already a job for this file
+      const compatibleFormats = getCompatibleFormats(file.category);
+      if (!compatibleFormats.includes(targetFormat)) {
+        setJobError(`Target format "${targetFormat}" is not supported for ${file.category} files`);
+        return;
+      }
+
       const existingJob = getJob(file.id);
       if (existingJob) {
-        if (existingJob.status === 'processing') return;
         if (existingJob.status === 'paused') {
-          await resumeJob(existingJob.id);
-          return;
+          await resumeJob(existingJob.id, targetFormat);
+        } else if (existingJob.status === 'failed' || existingJob.status === 'canceled') {
+          await retryJob(existingJob.id, targetFormat);
+        } else if (existingJob.status === 'queued' && !isJobScheduled(existingJob.id)) {
+          void startJob(existingJob.id);
         }
-        if (existingJob.status === 'queued') {
-          await existingJob.start();
-          return;
-        }
-        if (existingJob.status === 'failed') {
-          existingJob.status = 'queued';
-          existingJob.progress = 0;
-          await existingJob.persistState();
-        }
-      }
-
-      // 2. Validate that the target format is supported for this file's category
-      const compatibleFormats = getCompatibleFormats(activeCategory!);
-      if (!compatibleFormats.includes(targetFormat)) {
-        alert(`Target format "${targetFormat}" is not supported for ${activeCategory} files`);
         return;
       }
 
-      // Create a new conversion job
-      const job = createJob(file.file, file, targetFormat);
-
-      // Mark as starting
-      await job.start();
-
-      // Check file size limits
-      const maxVideoSize = 100 * 1024 * 1024;
-      const maxAudioSize = 50 * 1024 * 1024;
-      const sizeLimit = activeCategory === 'video' ? maxVideoSize : maxAudioSize;
-
-      const sizeValidation = validateFile(file.file, [], sizeLimit);
-      if (!sizeValidation.valid) {
-        await job.fail(sizeValidation.error || 'File exceeds size limit');
-        return;
-      }
-
-      // Process with FFmpeg.wasm
-      const abortController = new AbortController();
-
-      const blob = await processWithFFmpeg(
-        file.file,
-        targetFormat,
-        () => {
-          abortController.abort();
-          job.cancel();
-        },
-        abortController.signal
-      );
-
-      if (blob) {
-        const sigValidation = await validateOutputSignature(blob, targetFormat);
-        if (!sigValidation.valid) {
-          await job.fail(sigValidation.error || 'Output signature validation failed');
-          return;
-        }
-
-        await completeJob(job.id, blob);
-      } else {
-        await job.fail('Conversion failed or was canceled');
-      }
+      // createJob adds the job to the sequential queue automatically
+      createJob(file.file, file, targetFormat);
     },
-    [targetFormat, activeCategory, createJob, resumeJob, completeJob, getJob]
+    [targetFormat, createJob, getJob, resumeJob, retryJob, startJob, isJobScheduled]
   );
+
+  // Queue every eligible file in the active category
+  const handleConvertAll = useCallback(async () => {
+    if (!activeCategory) return;
+    setJobError('');
+    if (!targetFormat) {
+      setJobError('Please select a target format first.');
+      return;
+    }
+
+    const compatibleFormats = getCompatibleFormats(activeCategory);
+    if (!compatibleFormats.includes(targetFormat)) {
+      setJobError(`Target format "${targetFormat}" is not supported for ${activeCategory} files`);
+      return;
+    }
+
+    const categoryFiles = displayFiles.filter(f => f.category === activeCategory);
+    for (const file of categoryFiles) {
+      const existingJob = getJob(file.id);
+      if (existingJob) {
+        if (existingJob.status === 'processing') {
+          continue;
+        }
+        if (existingJob.status === 'completed') {
+          if (existingJob.targetFormat === targetFormat) continue;
+          await retryJob(existingJob.id, targetFormat);
+          continue;
+        }
+        if (existingJob.status === 'paused') {
+          await resumeJob(existingJob.id, targetFormat);
+        } else if (existingJob.status === 'failed' || existingJob.status === 'canceled') {
+          await retryJob(existingJob.id, targetFormat);
+        } else if (existingJob.status === 'queued' && !isJobScheduled(existingJob.id)) {
+          void startJob(existingJob.id);
+        }
+      } else {
+        createJob(file.file, file, targetFormat);
+      }
+    }
+  }, [
+    activeCategory,
+    targetFormat,
+    displayFiles,
+    getJob,
+    createJob,
+    startJob,
+    resumeJob,
+    retryJob,
+    isJobScheduled,
+  ]);
+
+  const categoryFiles = activeCategory ? getCategoryFiles(activeCategory) : [];
+  const categoryJobs = categoryFiles
+    .map(file => getJob(file.id))
+    .filter((job): job is ConversionJob => Boolean(job));
+  const completedJobs = categoryJobs.filter(
+    job => job.status === 'completed' && Boolean(job.storedBlob)
+  );
+  const queuedCount = categoryJobs.filter(job => job.status === 'queued').length;
+  const processingCount = categoryJobs.filter(job => job.status === 'processing').length;
+
+  const handleDownloadAll = () => {
+    completedJobs.forEach((job, index) => {
+      window.setTimeout(() => {
+        if (!job.storedBlob) return;
+        const url = URL.createObjectURL(job.storedBlob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = job.outputName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      }, index * 150);
+    });
+  };
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
@@ -374,26 +207,30 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
         <div className="max-w-3xl mx-auto">
           <DropZone
             onFilesSelected={handleFilesSelected}
+            initialFiles={selectedFiles}
             maxFiles={50}
             maxFileSize={500 * 1024 * 1024}
           />
         </div>
       </section>
 
+      {/* Global Conversion Queue */}
+      <JobQueuePanel />
+
       {/* Category Grid */}
-      {files.length > 0 && (
+      {displayFiles.length > 0 && (
         <section className="mb-12" aria-labelledby="categories-heading">
           <div className="flex items-center justify-between mb-6">
             <h2 id="categories-heading" className="text-2xl font-bold text-neutral-900">
               Select Conversion Category
             </h2>
             <div className="text-sm text-neutral-500">
-              {files.length} file{files.length !== 1 ? 's' : ''} selected
+              {displayFiles.length} file{displayFiles.length !== 1 ? 's' : ''} selected
             </div>
           </div>
           <CategoryGrid
             categories={CATEGORIES}
-            files={files}
+            files={displayFiles}
             onCategorySelect={handleCategorySelect}
             activeCategory={activeCategory}
           />
@@ -405,45 +242,77 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
         <section className="mb-12" aria-labelledby="conversion-heading">
           <div className="card overflow-hidden">
             <div className="border-b border-neutral-200 px-6 py-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
                   <h3 className="text-lg font-semibold text-neutral-900">
                     {CATEGORIES.find(c => c.id === activeCategory)?.label} Conversion Queue
                   </h3>
+                  <p className="mt-1 text-xs text-neutral-500">
+                    {categoryFiles.length} file{categoryFiles.length !== 1 ? 's' : ''}
+                    {processingCount > 0 ? ` • ${processingCount} processing` : ''}
+                    {queuedCount > 0 ? ` • ${queuedCount} queued` : ''}
+                    {completedJobs.length > 0 ? ` • ${completedJobs.length} completed` : ''}
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveCategory(undefined)}
-                  className="text-sm font-medium text-primary-600 hover:text-primary-700 transition-colors"
-                >
-                  Back to categories
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  {completedJobs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadAll}
+                      className="text-sm font-medium text-primary-600 hover:text-primary-700 transition-colors"
+                    >
+                      Download all ({completedJobs.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleConvertAll()}
+                    disabled={!targetFormat || categoryFiles.length === 0}
+                    className="btn-primary text-xs py-2 px-3 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {targetFormat ? `Convert all to ${targetFormat.toUpperCase()}` : 'Convert all'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveCategory(undefined)}
+                    className="text-sm font-medium text-primary-600 hover:text-primary-700 transition-colors"
+                  >
+                    Back to categories
+                  </button>
+                </div>
               </div>
             </div>
             <div className="p-6">
+              {jobError && (
+                <div className="mb-4 rounded-lg bg-red-50 p-4 text-sm text-red-700" role="alert">
+                  {jobError}
+                </div>
+              )}
               <div className="mb-6 flex flex-wrap items-center gap-4 bg-neutral-50 p-4 rounded-xl border border-neutral-200">
                 <span className="text-sm font-medium text-neutral-700">Target Output Format:</span>
                 <div className="flex flex-wrap gap-2">
                   {getCompatibleFormats(activeCategory).map(fmt => (
-                    <FormatControlButton
+                    <button
                       key={fmt}
-                      format={fmt}
-                      targetFormat={targetFormat}
-                      setTargetFormat={setTargetFormat}
-                      category={activeCategory}
-                      job={useConversionManager().getJob(files[0]?.id || '') || null}
-                      file={
-                        files.find(f => f.category === activeCategory)?.file ??
-                        new File([''], 'file', { type: 'application/octet-stream' })
-                      }
-                    />
+                      type="button"
+                      onClick={() => setTargetFormat(fmt)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                        targetFormat === fmt
+                          ? 'bg-primary-600 text-white shadow-sm ring-2 ring-primary-400 ring-offset-1'
+                          : 'bg-white text-neutral-700 border border-neutral-200 hover:border-primary-300'
+                      }`}
+                    >
+                      {targetFormat === fmt
+                        ? `✓ Selected (${fmt.toUpperCase()})`
+                        : fmt.toUpperCase()}
+                    </button>
                   ))}
                 </div>
               </div>
 
               <div className="space-y-4 max-h-[500px] overflow-y-auto scrollbar-thin">
-                {getCategoryFiles(activeCategory).map(file => {
-                  const job = useConversionManager().getJob(file.id);
+                {categoryFiles.map(file => {
+                  const job = getJob(file.id);
 
                   return (
                     <div
@@ -466,60 +335,36 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-3">
+                      <div className="flex w-full flex-col gap-2 sm:w-72 sm:items-end">
                         {job ? (
-                          <div>
-                            <span className="text-xs font-medium text-neutral-600">
-                              {job.getStatusDisplay()}: {job.progress}%
-                            </span>
-                            {job.status === 'processing' && (
-                              <button
-                                type="button"
-                                onClick={() => void pauseJob(job.id)}
-                                className="px-2 py-1 text-xs text-white bg-yellow-400 rounded hover:bg-yellow-300 transition-colors"
-                                title="Pause"
-                              >
-                                ⏸️
-                              </button>
-                            )}
-                            {job.status === 'paused' && (
-                              <button
-                                type="button"
-                                onClick={() => void resumeJob(job.id)}
-                                className="px-2 py-1 text-xs text-white bg-green-500 rounded hover:bg-green-400 transition-colors"
-                                title="Resume"
-                              >
-                                ▶️
-                              </button>
-                            )}
-                            {job.status === 'failed' && (
-                              <span className="text-xs text-red-500">
-                                ❌ {job.error || 'Failed'}
+                          <>
+                            <div className="flex items-center gap-2">
+                              <JobStatusBadge status={job.status} />
+                              <span className="text-xs font-medium text-neutral-500">
+                                {job.targetFormat.toUpperCase()}
                               </span>
+                            </div>
+                            {(job.status === 'processing' ||
+                              job.status === 'paused' ||
+                              job.status === 'completed' ||
+                              job.status === 'failed') && (
+                              <div className="flex w-full items-center gap-2">
+                                <div className="flex-1">
+                                  <JobProgressBar progress={job.progress} status={job.status} />
+                                </div>
+                                <span className="w-9 text-right text-xs font-medium text-neutral-600">
+                                  {Math.round(job.progress)}%
+                                </span>
+                              </div>
                             )}
-                            {job.status === 'completed' && (
-                              <a
-                                href={job.storedBlob ? URL.createObjectURL(job.storedBlob) : ''}
-                                download={file.name.replace(/\.[^ .]*$/, `.${targetFormat || ''}`)}
-                                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 transition-colors shadow-sm"
-                              >
-                                <svg
-                                  className="w-4 h-4"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  viewBox="0 0 24 24"
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    strokeWidth={2}
-                                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
-                                  />
-                                </svg>
-                                Download
-                              </a>
-                            )}
-                          </div>
+                            {job.error &&
+                              (job.status === 'failed' || job.status === 'canceled') && (
+                                <p className="max-w-xs break-words text-right text-xs text-red-600">
+                                  {job.error}
+                                </p>
+                              )}
+                            <JobActions job={job} />
+                          </>
                         ) : (
                           <button
                             type="button"
@@ -539,7 +384,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
                   );
                 })}
               </div>
-              {getCategoryFiles(activeCategory).length === 0 && (
+              {categoryFiles.length === 0 && (
                 <div className="text-center py-12 text-neutral-500">
                   <p>No files in this category</p>
                   <p className="text-sm mt-1">Add files of this type to begin conversion</p>
@@ -551,7 +396,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: string) => void })
       )}
 
       {/* Empty State */}
-      {files.length === 0 && (
+      {displayFiles.length === 0 && (
         <section className="text-center py-16" aria-labelledby="empty-state-heading">
           <h2 id="empty-state-heading" className="sr-only">
             No files selected

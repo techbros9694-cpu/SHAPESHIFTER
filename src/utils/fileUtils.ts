@@ -13,6 +13,16 @@ export function generateFileId(): string {
 }
 
 /**
+ * Build the output file name: keep the original base name and replace only the extension.
+ */
+export function getOutputFileName(originalName: string, targetFormat: string): string {
+  const format = targetFormat.toLowerCase().replace(/^\./, '');
+  const lastDot = originalName.lastIndexOf('.');
+  const base = lastDot > 0 ? originalName.slice(0, lastDot) : originalName;
+  return `${base}.${format}`;
+}
+
+/**
  * Format file size in human-readable format
  */
 export function formatFileSize(bytes: number): string {

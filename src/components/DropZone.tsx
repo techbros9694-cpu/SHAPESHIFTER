@@ -11,6 +11,7 @@ interface DropZoneProps {
   acceptedTypes?: string[];
   maxFiles?: number;
   maxFileSize?: number;
+  initialFiles?: FileInfo[];
   disabled?: boolean;
 }
 
@@ -19,6 +20,7 @@ export function DropZone({
   acceptedTypes = [],
   maxFiles = 50,
   maxFileSize = 100 * 1024 * 1024,
+  initialFiles = [],
   disabled = false,
 }: DropZoneProps) {
   const { isDragActive, files, errors, getRootProps, getInputProps, clearFiles, removeFile } =
@@ -26,6 +28,7 @@ export function DropZone({
       acceptedTypes,
       maxFiles,
       maxFileSize,
+      initialFiles,
       onFilesChange: onFilesSelected,
     });
 
